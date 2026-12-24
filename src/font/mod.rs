@@ -5,9 +5,9 @@
 
 mod cff;
 mod glyf;
-mod gsub;
 mod reader;
 mod set;
+mod shape;
 
 use std::sync::Arc;
 
@@ -15,6 +15,7 @@ use crate::path::Path;
 use cff::Cff;
 use reader::{i16_at, slice, u16_at, u32_at};
 pub(crate) use set::FontSet;
+pub(crate) use shape::{Options, Placed};
 
 /// Limits for broken or hostile fonts.
 const MAX_NAMES: u16 = 4096;

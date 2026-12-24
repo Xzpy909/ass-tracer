@@ -16,7 +16,8 @@ It reads subtitles and draws them as a picture to lay over the video:
 - [x] Its own reading of TrueType and OpenType fonts, with ligatures
 - [x] `\t`, karaoke, rotation, slant, blur, clipping with a drawing, `Banner` and `Scroll`
 - [x] Text that stays the same is not drawn again, and several events are drawn at the same time
-- [ ] Kerning, right-to-left and other complex scripts, vertical text
+- [x] Text from right to left, connected Arabic letters, accents in their places, kerning
+- [ ] Vertical text, and scripts whose letters change places, such as Devanagari
 
 ## Use
 
@@ -49,4 +50,4 @@ libass (ISC license) is the reference for how subtitles should look. Its source 
 
 ## License
 
-[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), whichever you prefer.
+[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), whichever you prefer. The tables in `src/unicode/tables.rs` are made from data of the Unicode Character Database, which is under the [Unicode license](LICENSE-UNICODE).

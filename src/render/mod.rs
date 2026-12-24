@@ -1,5 +1,6 @@
 //! Drawing the events of a moment.
 
+mod direction;
 mod draw;
 mod format;
 mod layout;
@@ -31,8 +32,12 @@ pub struct Frame {
 /// Draws subtitles.
 ///
 /// Fonts have to be given with [`Renderer::add_font`]; nothing is loaded from
-/// the system. What is not drawn yet: kerning, vertical text, and scripts that
-/// are written from right to left or need more than ligatures.
+/// the system. What is not drawn yet: vertical text, and scripts whose letters
+/// change places, such as Devanagari.
+///
+/// Letters are only kerned if the script has the header `Kerning: yes`. In
+/// text that is written from right to left, runs of different formatting go
+/// from left to right, unless the style has the encoding -1.
 ///
 /// Colours are those of the script. Players usually have to adapt them to the
 /// video when the script has a `YCbCr Matrix` header.

@@ -405,7 +405,7 @@ impl Look {
         let contours = match &glyph.shape {
             Shape::None => return,
             Shape::Drawing(path) => place(path, zero),
-            Shape::Glyph { font, id } => {
+            Shape::Glyphs { font, parts } => {
                 let font = fonts.get(*font);
                 let size = format.font_scale(font, self.scale);
                 if format.weight > font.weight.saturating_add(WEIGHT_TOLERANCE) {
@@ -437,7 +437,7 @@ impl Look {
                     x: bolder.x,
                     y: -bolder.y,
                 };
-                place(&glyph_path(font, *id, format, self.scale), offset)
+                place(&glyph_path(font, parts, format, self.scale), offset)
             }
         };
         let decoration = place(&decoration, zero);

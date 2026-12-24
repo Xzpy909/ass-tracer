@@ -6,9 +6,15 @@ use ass_tracer::{Frame, Renderer, Script};
 /// away from the left, on a grid of 1000. Lines reach from 800 above the
 /// baseline to 200 below it, so a font size of 10 gives blocks of 8 by 7.
 fn font(family: &str) -> Vec<u8> {
-    let words =
-        |values: &[i16]| -> Vec<u8> { values.iter().flat_map(|v| v.to_be_bytes()).collect() };
+    font_with(family, None)
+}
 
+fn words(values: &[i16]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_be_bytes()).collect()
+}
+
+/// The same with another table.
+fn font_with(family: &str, extra: Option<(&'static [u8; 4], Vec<u8>)>) -> Vec<u8> {
     let mut head = vec![0; 54];
     head[18..20].copy_from_slice(&1000u16.to_be_bytes());
     head[36..44].copy_from_slice(&words(&[0, -200, 1000, 800]));
@@ -32,7 +38,7 @@ fn font(family: &str) -> Vec<u8> {
     let mut names = words(&[0, 1, 18, 3, 1, 0x409, 1, name.len() as i16, 0]);
     names.extend(name);
 
-    let tables: [(&[u8; 4], Vec<u8>); 8] = [
+    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
         (b"cmap", cmap),
         (b"glyf", glyf),
         (b"head", head),
@@ -42,6 +48,7 @@ fn font(family: &str) -> Vec<u8> {
         (b"maxp", maxp),
         (b"name", names),
     ];
+    tables.extend(extra);
     let mut directory = words(&[1, 0, tables.len() as i16, 0, 0, 0]);
     let mut body = Vec::new();
     let start = 12 + 16 * tables.len();
@@ -348,6 +355,68 @@ fn invisible_characters() {
     let frame = render(PLAIN, &["\u{200b}a\u{3000}\u{200d}b"]);
     assert_eq!(pixel(&frame, 25, 15), [0; 4]);
     assert_eq!(ink(&frame), [11, 11, 39, 18]);
+}
+
+#[test]
+fn text_from_right_to_left() {
+    // The font has a box for the letters of ASCII only, so the order shows in
+    // the gaps that Hebrew letters leave.
+    let gaps = |text: &str| -> Vec<bool> {
+        let frame = render(PLAIN, &[text]);
+        (0..6)
+            .map(|i| pixel(&frame, 15 + 10 * i, 15)[3] == 0)
+            .collect()
+    };
+    let (x, o) = (true, false);
+    assert_eq!(gaps("ab\u{5d0}cd"), [o, o, x, o, o, x]);
+    // The number stays on the left of the letter that comes before it.
+    assert_eq!(gaps("a\u{5d0}12"), [o, o, o, x, x, x]);
+    // Without the special encoding, formatting keeps runs in their places.
+    assert_eq!(gaps("\u{5d0}{\\c&HFF&}12"), [x, o, o, x, x, x]);
+    assert_eq!(gaps("{\\fe-1}\u{5d0}{\\c&HFF&}12"), [o, o, x, x, x, x]);
+    assert_eq!(gaps("{\\fe-1}\u{5d0}12 b"), [o, x, o, o, x, x]);
+}
+
+#[test]
+fn kerning() {
+    // One list with one pair, which brings the letters closer by 200.
+    let table = words(&[0, 1, 0, 20, 1, 1, 6, 0, 0, 1, 1, -200]);
+    let mut renderer = Renderer::new(200, 100);
+    renderer.add_font(&font_with("Blocks", Some((b"kern", table))));
+    let mut end = |header: &str| {
+        let text = "[V4+ Styles]\nStyle: Default,Blocks,10,&HFFFFFF,0,0,0,0,0,0,0,100,100,0,0,\
+                    1,0,0,7,10,10,10,1\n[Events]\nDialogue: 0,0:00:00.00,0:00:10.00,Default,,\
+                    0,0,0,,aaa\n";
+        let head = "[Script Info]\nPlayResX: 200\nPlayResY: 100\n";
+        let script = Script::parse(format!("{head}{header}{text}").as_bytes());
+        bounds(&renderer.render(&script, 0), WHITE).unwrap()[2]
+    };
+    assert_eq!(end(""), 39);
+    assert_eq!(end("Kerning: no\n"), 39);
+    assert_eq!(end("Kerning: yes\n"), 35);
+}
+
+#[test]
+fn ligatures() {
+    let mut table = words(&[1, 0, 10, 30, 44]);
+    // One script with one feature, which has one lookup.
+    table.extend([&words(&[1])[..], b"latn", &words(&[8, 4, 0, 0, -1, 1, 0])].concat());
+    table.extend([&words(&[1])[..], b"liga", &words(&[8, 0, 1, 0])].concat());
+    // Two blocks become a single one.
+    table.extend(words(&[1, 4, 4, 0, 1, 8]));
+    table.extend(words(&[1, 8, 1, 14, 1, 1, 1, 1, 4, 1, 2, 1]));
+    let mut renderer = Renderer::new(200, 100);
+    renderer.add_font(&font_with("Blocks", Some((b"GSUB", table))));
+    let mut end = |text: &str| {
+        let frame = renderer.render(&script(PLAIN, &[text]), 0);
+        bounds(&frame, WHITE).unwrap()[2]
+    };
+    assert_eq!(end("a"), 19);
+    assert_eq!(end("aa"), 19);
+    assert_eq!(end("aaa"), 29);
+    // Not across a change of the look, and not with wider spaces.
+    assert_eq!(end(r"a{\alpha&H00&\u1}a"), 29);
+    assert_eq!(end(r"{\fsp2}aa"), 31);
 }
 
 #[test]

@@ -1,13 +1,15 @@
 use std::collections::HashMap;
 
 use super::Scale;
+use super::direction::{Direction, put_in_order, scripts};
 use super::format::{Content, Format, Item, Karaoke, Symbol};
 use crate::drawing::{DrawCommand, Point};
-use crate::font::{Font, FontSet};
+use crate::font::{Font, FontSet, Options, Placed};
 use crate::path::{Bounds, Path};
 use crate::raster::Area;
 use crate::script::{Effect, Event, Script, WrapStyle};
 use crate::tags::KaraokeKind;
+use crate::unicode;
 
 /// The slope that stands in for a missing italic font.
 const SLANT: f64 = 0.2125;
@@ -21,9 +23,11 @@ const MAX_SIZE: f64 = 32768.0;
 pub(super) enum Shape {
     /// Nothing to draw, such as a line break.
     None,
-    Glyph {
+    /// Glyphs of a font, and how far each is from the start of the baseline.
+    /// Most characters have one.
+    Glyphs {
         font: usize,
-        id: u16,
+        parts: Vec<(u16, Point)>,
     },
     Drawing(Path),
 }
@@ -131,7 +135,7 @@ impl Layout {
         if banner {
             content.wrap = WrapStyle::None;
         }
-        let mut glyphs = shape(&content, fonts, scale)?;
+        let (mut glyphs, direction) = shape(&content, fonts, scale)?;
 
         let (play_x, play_y) = script.info.play_res();
         let across = |x: f64| x * scale.x / scale.aspect;
@@ -145,6 +149,12 @@ impl Layout {
         trim(&mut glyphs, &lines);
         let height = place_lines(&mut glyphs, &lines);
         highlight(&mut glyphs, &content.formats, (time - event.start) as f64);
+        let mut order = Vec::with_capacity(glyphs.len());
+        for range in ranges(&lines, glyphs.len()) {
+            let line = direction.order(range);
+            put_in_order(&mut glyphs, &line);
+            order.push(line);
+        }
         let (column, row) = ((content.alignment - 1) % 3, (content.alignment - 1) / 3);
         align(&mut glyphs, &lines, width, column);
         if banner {
@@ -229,7 +239,7 @@ impl Layout {
                 y: origin.y * scale.y,
             },
         );
-        slope(&mut glyphs, &lines, &content.formats);
+        slope(&mut glyphs, &order, &content.formats);
         for glyph in &mut glyphs {
             glyph.x += x;
             glyph.y += y;
@@ -281,7 +291,7 @@ impl Layout {
 }
 
 /// Chooses fonts and glyphs, and lines them up without line breaks.
-fn shape(content: &Content, fonts: &FontSet, scale: Scale) -> Option<Vec<Glyph>> {
+fn shape(content: &Content, fonts: &FontSet, scale: Scale) -> Option<(Vec<Glyph>, Direction)> {
     let mut chosen: HashMap<(usize, char), usize> = HashMap::new();
     let mut font_for = |format: usize, c: char| {
         // Line breaks have the height of a space.
@@ -295,9 +305,7 @@ fn shape(content: &Content, fonts: &FontSet, scale: Scale) -> Option<Vec<Glyph>>
         Some(font)
     };
     let mut glyphs: Vec<Glyph> = Vec::with_capacity(content.items.len());
-    // The font of each glyph that has one, for finding runs.
-    let mut run: Vec<(u16, usize)> = Vec::new();
-    let mut run_font = None;
+    let mut used_fonts: Vec<Option<usize>> = Vec::with_capacity(content.items.len());
     let mut last_kind = None;
     for (i, item) in content.items.iter().enumerate() {
         let Item {
@@ -316,11 +324,11 @@ fn shape(content: &Content, fonts: &FontSet, scale: Scale) -> Option<Vec<Glyph>>
         last_kind = karaoke.kind.or(last_kind);
         match symbol {
             Symbol::Char(c) => {
-                let font = font_for(*index, *c);
-                if starts_run || run_font != font || *c == '\n' {
-                    finish_run(&mut run, run_font, content, fonts, scale, &mut glyphs);
-                    run_font = font;
-                }
+                // What is invisible does not need another font.
+                let last = used_fonts.last().copied().flatten();
+                let last = last.filter(|_| !starts_run && unicode::is_invisible(*c));
+                let font = last.or_else(|| font_for(*index, *c));
+                used_fonts.push(font);
                 let mut glyph = Glyph {
                     shape: Shape::None,
                     format: *index,
@@ -341,9 +349,6 @@ fn shape(content: &Content, fonts: &FontSet, scale: Scale) -> Option<Vec<Glyph>>
                     let size = format.font_scale(font, scale) * format.scale.y;
                     glyph.ascent = round(font.ascent * size);
                     glyph.descent = round(font.descent * size);
-                    if *c != '\n' {
-                        run.push((font.glyph(*c).unwrap_or(0), i));
-                    }
                 }
                 glyphs.push(glyph);
             }
@@ -352,8 +357,7 @@ fn shape(content: &Content, fonts: &FontSet, scale: Scale) -> Option<Vec<Glyph>>
                 scale: factor,
                 baseline_offset,
             } => {
-                finish_run(&mut run, run_font, content, fonts, scale, &mut glyphs);
-                run_font = None;
+                used_fonts.push(None);
                 glyphs.push(drawing(
                     commands,
                     Point {
@@ -367,7 +371,66 @@ fn shape(content: &Content, fonts: &FontSet, scale: Scale) -> Option<Vec<Glyph>>
             }
         }
     }
-    finish_run(&mut run, run_font, content, fonts, scale, &mut glyphs);
+
+    let text: Vec<char> = glyphs.iter().map(|glyph| glyph.symbol).collect();
+    let has_spacing = |glyph: &Glyph| content.formats[glyph.format].spacing != 0.0;
+    let separate = (0..glyphs.len())
+        .map(|i| glyphs[i].starts_run || has_spacing(&glyphs[i - 1]))
+        .collect();
+    let direction = Direction::new(&text, separate, content.whole_text);
+    let scripts = scripts(&text);
+    let mut start = 0;
+    for i in 0..glyphs.len() {
+        let next = i + 1;
+        let ends = next == glyphs.len()
+            || glyphs[next].starts_run
+            || text[i] == '\n'
+            || text[next] == '\n'
+            || used_fonts[next] != used_fonts[i]
+            || scripts[next] != scripts[i]
+            || direction.levels[next] != direction.levels[i]
+            || (!direction.whole && has_spacing(&glyphs[i]));
+        if !ends {
+            continue;
+        }
+        let range = start..next;
+        start = next;
+        let Some(font) = used_fonts[i].filter(|_| text[i] != '\n') else {
+            continue;
+        };
+        let format = &content.formats[glyphs[i].format];
+        let options = Options {
+            right_to_left: direction.is_right_to_left(i),
+            script: scripts[i],
+            ligatures: format.spacing == 0.0,
+            kerning: content.kerning,
+        };
+        // Letters connect to what looks different only in whole texts. Without
+        // that, the characters that control this can still be next to them.
+        let is_joiner = |i: usize| matches!(text[i], '\u{200c}' | '\u{200d}');
+        let mut before = 0..range.start;
+        let mut after = next..text.len();
+        if !direction.whole {
+            let first = range.start;
+            let has_joiner = first > 0 && !glyphs[first].starts_run && is_joiner(first - 1);
+            before.start = first - usize::from(has_joiner);
+            let has_joiner = next < text.len() && !glyphs[next].starts_run && is_joiner(next);
+            after.end = next + usize::from(has_joiner);
+        }
+        let (before, after) = (&text[before], &text[after]);
+        let placed = fonts
+            .get(font)
+            .shape(before, &text[range.clone()], after, options);
+        place_glyphs(
+            &mut glyphs[range],
+            &placed,
+            font,
+            fonts,
+            format,
+            scale,
+            options,
+        );
+    }
     // An upright letter must not touch the slanted one before it.
     for i in 1..glyphs.len() {
         let italic = |glyph: &Glyph| content.formats[glyph.format].italic;
@@ -382,93 +445,92 @@ fn shape(content: &Content, fonts: &FontSet, scale: Scale) -> Option<Vec<Glyph>>
     }
     let mut x = 0.0;
     for glyph in &mut glyphs {
-        let format = &content.formats[glyph.format];
-        if !matches!(glyph.shape, Shape::Drawing(_)) && glyph.symbol != '\n' {
-            glyph.advance += round(format.spacing * scale.x / scale.aspect * format.scale.x);
-        }
         glyph.x = x;
         x += glyph.advance;
     }
-    (!glyphs.is_empty()).then_some(glyphs)
+    (!glyphs.is_empty()).then_some((glyphs, direction))
 }
 
-/// Turns characters that share a font and a format into glyphs.
-fn finish_run(
-    run: &mut Vec<(u16, usize)>,
-    font: Option<usize>,
-    content: &Content,
-    fonts: &FontSet,
-    scale: Scale,
+/// Gives glyphs to the characters of a run. A character can get several, or
+/// none if it is part of another.
+fn place_glyphs(
     glyphs: &mut [Glyph],
+    placed: &[Placed],
+    index: usize,
+    fonts: &FontSet,
+    format: &Format,
+    scale: Scale,
+    options: Options,
 ) {
-    let (Some(index), Some((_, first))) = (font, run.first()) else {
-        run.clear();
-        return;
-    };
     let font = fonts.get(index);
-    let format = &content.formats[glyphs[*first].format];
-    font.substitute(run, format.spacing == 0.0);
     let size = format.font_scale(font, scale);
-    for (id, i) in run.drain(..) {
-        let glyph = &mut glyphs[i];
-        // What nobody should see must not become an empty box if the font
-        // does not have it.
-        let blank = match glyph.symbol {
-            '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' => Some(0.0),
-            '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' => Some(0.0),
-            c if id == 0 => space_width(c),
-            _ => None,
-        };
-        if let Some(width) = blank {
-            glyph.advance = round(width * font.units_per_em * size * format.scale.x);
+    let across = |v: f64| round(v * size * format.scale.x);
+    let spacing = round(format.spacing * scale.x / scale.aspect * format.scale.x);
+    for group in placed.chunk_by(|a, b| a.cluster == b.cluster) {
+        let Some(glyph) = glyphs.get_mut(group[0].cluster) else {
             continue;
+        };
+        let mut parts = Vec::with_capacity(group.len());
+        let mut add = |placed: &Placed| {
+            if let Some(id) = placed.glyph {
+                let offset = Point {
+                    x: glyph.advance + across(placed.x),
+                    y: round(-placed.y * size * format.scale.y),
+                };
+                parts.push((id, offset));
+            }
+            glyph.advance += across(placed.advance);
+        };
+        // Inside of a character, everything goes from left to right.
+        if options.right_to_left {
+            group.iter().rev().for_each(&mut add);
+        } else {
+            group.iter().for_each(&mut add);
         }
-        glyph.advance = round(font.advance(id) * size * format.scale.x);
-        glyph.shape = Shape::Glyph { font: index, id };
-        if let Some(bounds) = glyph_path(font, id, format, scale).bounds() {
-            glyph.edges = (bounds.min.x, bounds.max.x);
+        glyph.advance += spacing;
+        if !parts.is_empty() {
+            if let Some(bounds) = glyph_path(font, &parts, format, scale).bounds() {
+                glyph.edges = (bounds.min.x, bounds.max.x);
+            }
+            glyph.shape = Shape::Glyphs { font: index, parts };
         }
     }
 }
 
-/// How wide a special space is, compared to the font size.
-fn space_width(c: char) -> Option<f64> {
-    Some(match c {
-        '\u{2001}' | '\u{2003}' | '\u{3000}' => 1.0,
-        '\u{2000}' | '\u{2002}' | '\u{2007}' => 1.0 / 2.0,
-        '\u{2004}' => 1.0 / 3.0,
-        '\u{a0}' | '\u{2005}' | '\u{2008}' => 1.0 / 4.0,
-        '\u{205f}' => 4.0 / 18.0,
-        '\u{2009}' => 1.0 / 5.0,
-        '\u{2006}' | '\u{202f}' => 1.0 / 6.0,
-        '\u{200a}' => 1.0 / 16.0,
-        _ => return None,
-    })
-}
-
-/// The shape of a glyph in pixels, with its baseline starting at zero.
-pub(super) fn glyph_path(font: &Font, id: u16, format: &Format, scale: Scale) -> Path {
+/// The shape of some glyphs in pixels, with the baseline starting at zero.
+pub(super) fn glyph_path(
+    font: &Font,
+    parts: &[(u16, Point)],
+    format: &Format,
+    scale: Scale,
+) -> Path {
     let size = format.font_scale(font, scale);
     let pixels = font.units_per_em * size * format.scale.x.max(format.scale.y);
+    let mut result = Path::default();
     if pixels > MAX_SIZE {
-        return Path::default();
-    }
-    let mut path = font.outline(id);
-    if format.italic && !font.italic {
-        for segment in &mut path.segments {
-            use crate::path::Segment::{Curve, Line, Move};
-            let slant = |p: &mut Point| p.x += p.y * SLANT;
-            match segment {
-                Move(p) | Line(p) => slant(p),
-                Curve(a, b, p) => [a, b, p].into_iter().for_each(slant),
-            }
-        }
+        return result;
     }
     let factor = Point {
         x: size * format.scale.x,
         y: -size * format.scale.y,
     };
-    path.placed(factor, Point::default())
+    for (id, offset) in parts {
+        let mut path = font.outline(*id);
+        if format.italic && !font.italic {
+            for segment in &mut path.segments {
+                use crate::path::Segment::{Curve, Line, Move};
+                let slant = |p: &mut Point| p.x += p.y * SLANT;
+                match segment {
+                    Move(p) | Line(p) => slant(p),
+                    Curve(a, b, p) => [a, b, p].into_iter().for_each(slant),
+                }
+            }
+        }
+        result
+            .segments
+            .extend(path.placed(factor, *offset).segments);
+    }
+    result
 }
 
 fn drawing(
@@ -674,13 +736,17 @@ fn highlight(glyphs: &mut [Glyph], formats: &[Format], now: f64) {
 }
 
 /// Lets the baseline of each run rise or fall with its vertical slant.
-fn slope(glyphs: &mut [Glyph], lines: &[usize], formats: &[Format]) {
-    for range in ranges(lines, glyphs.len()) {
+fn slope(glyphs: &mut [Glyph], order: &[Vec<usize>], formats: &[Format]) {
+    let mut place = 0;
+    for line in order {
         let mut down = 0.0;
-        for glyph in &mut glyphs[range] {
-            if glyph.starts_run {
+        for &i in line {
+            // Runs are told by their place, also if they are out of order.
+            if glyphs[place].starts_run {
                 down = 0.0;
             }
+            place += 1;
+            let glyph = &mut glyphs[i];
             let format = &formats[glyph.format];
             glyph.y += down;
             if !glyph.skip && format.scale.x > 0.0 {

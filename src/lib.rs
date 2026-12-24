@@ -34,6 +34,7 @@ mod raster;
 mod render;
 mod script;
 mod tags;
+mod unicode;
 
 pub use color::{Color, Rgb};
 pub use drawing::{DrawCommand, Point, parse_drawing};
