@@ -17,7 +17,7 @@ const SLANT: f64 = 0.2125;
 const MAX_SIZE: f64 = 32768.0;
 
 /// Where the shape of a glyph comes from.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum Shape {
     /// Nothing to draw, such as a line break.
     None,
@@ -30,7 +30,7 @@ pub(super) enum Shape {
 
 /// A letter or drawing in its place. Measures are in pixels, with y downwards,
 /// but before the correction for pixels that are not square.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Glyph {
     pub(super) shape: Shape,
     pub(super) format: usize,
@@ -50,6 +50,20 @@ pub(super) struct Glyph {
     pub(super) starts_run: bool,
     karaoke: Karaoke,
     pub(super) highlight: Option<Highlight>,
+}
+
+impl Glyph {
+    /// The glyph without anything that depends on karaoke or on the rest of
+    /// the event.
+    pub(super) fn plain(&self) -> Self {
+        Self {
+            format: 0,
+            starts_run: false,
+            karaoke: Karaoke::default(),
+            highlight: None,
+            ..self.clone()
+        }
+    }
 }
 
 /// How far karaoke has come.

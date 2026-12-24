@@ -31,9 +31,9 @@ pub(crate) fn gaussian(mask: &Mask, sigma_x: f64, sigma_y: f64) -> Mask {
         y1: mask.area.y1 + reach(sigma_y),
     };
     let padded = padded(mask, area);
-    let data: Vec<f32> = padded.data.iter().map(|v| f32::from(*v)).collect();
-    let data = blur_and_turn(&data, area.width(), sigma_x as f32);
-    let data = blur_and_turn(&data, area.height(), sigma_y as f32);
+    let mut data: Vec<f32> = padded.data.iter().map(|v| f32::from(*v)).collect();
+    blur_rows(&mut data, area.width(), sigma_x as f32);
+    let data = blur_columns(data, area.width(), sigma_y as f32);
     Mask {
         area,
         data: data.into_iter().map(|v| (v + 0.5) as u8).collect(),
@@ -114,41 +114,63 @@ fn average(data: &mut [u8], width: usize) {
     }
 }
 
-/// Blurs the rows, and swaps rows with columns. Doing it twice blurs both.
-fn blur_and_turn(data: &[f32], width: usize, sigma: f32) -> Vec<f32> {
-    let height = data.len() / width;
-    let mut result = vec![0.0; data.len()];
+fn blur_rows(data: &mut [f32], width: usize, sigma: f32) {
     let kernel = kernel(sigma);
-    let mut row = vec![0.0; width];
     let mut other = vec![0.0; width];
-    for (y, line) in data.chunks_exact(width).enumerate() {
+    for row in data.chunks_exact_mut(width) {
         // Rows without anything stay empty.
-        if line.iter().all(|v| *v == 0.0) {
+        if row.iter().all(|v| *v == 0.0) {
             continue;
         }
-        row.copy_from_slice(line);
         if sigma > SMALL {
             for _ in 0..3 {
-                moving_average(&row, &mut other, sigma);
-                std::mem::swap(&mut row, &mut other);
+                moving_average(row, &mut other, sigma);
+                row.copy_from_slice(&other);
             }
-        } else {
-            for (x, out) in other.iter_mut().enumerate() {
-                let mut sum = line[x] * kernel[0];
-                for (i, weight) in kernel.iter().enumerate().skip(1) {
-                    let left = x.checked_sub(i).map_or(0.0, |x| line[x]);
-                    let right = line.get(x + i).copied().unwrap_or(0.0);
-                    sum += (left + right) * weight;
-                }
-                *out = sum;
-            }
-            std::mem::swap(&mut row, &mut other);
+            continue;
         }
-        for (x, v) in row.iter().enumerate() {
-            result[x * height + y] = *v;
+        for (x, out) in other.iter_mut().enumerate() {
+            let mut sum = row[x] * kernel[0];
+            for (i, weight) in kernel.iter().enumerate().skip(1) {
+                let left = x.checked_sub(i).map_or(0.0, |x| row[x]);
+                let right = row.get(x + i).copied().unwrap_or(0.0);
+                sum += (left + right) * weight;
+            }
+            *out = sum;
+        }
+        row.copy_from_slice(&other);
+    }
+}
+
+/// Goes through whole rows at a time, which is much faster than one column
+/// after the other.
+fn blur_columns(mut data: Vec<f32>, width: usize, sigma: f32) -> Vec<f32> {
+    let mut result = vec![0.0; data.len()];
+    if sigma > SMALL {
+        let mut sums = vec![0.0f64; width];
+        for _ in 0..3 {
+            moving_average_of_rows(&data, &mut result, &mut sums, sigma);
+            std::mem::swap(&mut data, &mut result);
+        }
+        return data;
+    }
+    let kernel = kernel(sigma);
+    for (y, out) in result.chunks_exact_mut(width).enumerate() {
+        for (i, weight) in kernel.iter().enumerate() {
+            let above = y.checked_sub(i).filter(|_| i > 0);
+            for y in above.into_iter().chain([y + i]) {
+                for (out, v) in out.iter_mut().zip(row_at(&data, width, y)) {
+                    *out += v * weight;
+                }
+            }
         }
     }
     result
+}
+
+/// A row, or nothing if it is outside.
+fn row_at(data: &[f32], width: usize, y: usize) -> &[f32] {
+    data.get(y * width..(y + 1) * width).unwrap_or(&[])
 }
 
 /// The weights of a pixel and its neighbours on one side.
@@ -176,16 +198,36 @@ fn kernel(sigma: f32) -> Vec<f32> {
     kernel
 }
 
-/// One of three passes that together are close to a normal distribution. The
-/// outermost pixels count only in part, so that any width is possible.
+/// One of three passes that together are close to a normal distribution.
+struct Average {
+    /// How many neighbours on each side count in full.
+    radius: usize,
+    /// How much the next ones count, so that any width is possible.
+    part: f32,
+    scale: f32,
+}
+
+impl Average {
+    fn new(sigma: f32) -> Self {
+        let variance = sigma * sigma / 3.0;
+        let radius = (((12.0 * variance + 1.0).sqrt() - 1.0) / 2.0).floor();
+        let full = 2.0 * radius + 1.0;
+        let part = full * (radius * (radius + 1.0) - 3.0 * variance)
+            / (6.0 * (variance - (radius + 1.0) * (radius + 1.0)));
+        Self {
+            radius: radius as usize,
+            part,
+            scale: 1.0 / (full + 2.0 * part),
+        }
+    }
+}
+
 fn moving_average(from: &[f32], to: &mut [f32], sigma: f32) {
-    let variance = sigma * sigma / 3.0;
-    let radius = (((12.0 * variance + 1.0).sqrt() - 1.0) / 2.0).floor();
-    let full = 2.0 * radius + 1.0;
-    let part = full * (radius * (radius + 1.0) - 3.0 * variance)
-        / (6.0 * (variance - (radius + 1.0) * (radius + 1.0)));
-    let scale = 1.0 / (full + 2.0 * part);
-    let radius = radius as usize;
+    let Average {
+        radius,
+        part,
+        scale,
+    } = Average::new(sigma);
     let at = |i: usize| from.get(i).copied().unwrap_or(0.0);
     // More digits keep the running sum exact enough.
     let mut sum: f64 = (0..=radius).map(|i| f64::from(at(i))).sum();
@@ -195,6 +237,38 @@ fn moving_average(from: &[f32], to: &mut [f32], sigma: f32) {
         *out = (sum as f32 + part * (before + after)) * scale;
         let leaving = x.checked_sub(radius).map_or(0.0, at);
         sum += f64::from(after) - f64::from(leaving);
+    }
+}
+
+/// The same from top to bottom, for all columns at once.
+fn moving_average_of_rows(from: &[f32], to: &mut [f32], sums: &mut [f64], sigma: f32) {
+    let Average {
+        radius,
+        part,
+        scale,
+    } = Average::new(sigma);
+    let width = sums.len();
+    let empty = vec![0.0; width];
+    let row = |y: Option<usize>| match y.map(|y| row_at(from, width, y)) {
+        Some(row) if !row.is_empty() => row,
+        _ => &empty,
+    };
+    sums.fill(0.0);
+    for y in 0..=radius {
+        for (sum, v) in sums.iter_mut().zip(row(Some(y))) {
+            *sum += f64::from(*v);
+        }
+    }
+    for (y, out) in to.chunks_exact_mut(width).enumerate() {
+        let before = row(y.checked_sub(radius + 1));
+        let after = row(Some(y + radius + 1));
+        let leaving = row(y.checked_sub(radius));
+        let columns = out.iter_mut().zip(sums.iter_mut());
+        let rows = before.iter().zip(after).zip(leaving);
+        for ((out, sum), ((before, after), leaving)) in columns.zip(rows) {
+            *out = (*sum as f32 + part * (before + after)) * scale;
+            *sum += f64::from(*after) - f64::from(*leaving);
+        }
     }
 }
 

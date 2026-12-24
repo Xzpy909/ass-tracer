@@ -9,7 +9,7 @@ mod gsub;
 mod reader;
 mod set;
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::path::Path;
 use cff::Cff;
@@ -23,7 +23,7 @@ const MAX_NAME_LENGTH: usize = 1024;
 /// One typeface of a font file. Measures are in font units, with y upwards.
 #[derive(Debug)]
 pub(crate) struct Font {
-    data: Rc<[u8]>,
+    data: Arc<[u8]>,
     tables: Vec<([u8; 4], usize, usize)>,
     /// Family names, then full names and the PostScript name, in lowercase.
     families: Vec<String>,
@@ -47,7 +47,7 @@ pub(crate) struct Font {
 impl Font {
     /// Reads all typefaces of a file, which can be a collection.
     pub(crate) fn load(data: &[u8]) -> Vec<Self> {
-        let data: Rc<[u8]> = data.into();
+        let data: Arc<[u8]> = data.into();
         if data.starts_with(b"ttcf") {
             let count = u32_at(&data, 8).unwrap_or(0).min(256) as usize;
             (0..count)
@@ -58,7 +58,7 @@ impl Font {
         }
     }
 
-    fn parse(data: &Rc<[u8]>, start: usize) -> Option<Self> {
+    fn parse(data: &Arc<[u8]>, start: usize) -> Option<Self> {
         let version = u32_at(data, start)?;
         if ![0x0001_0000, 0x4f54_544f, 0x7472_7565].contains(&version) {
             return None;
@@ -73,7 +73,7 @@ impl Font {
             })
             .collect();
         let mut font = Self {
-            data: Rc::clone(data),
+            data: Arc::clone(data),
             tables,
             families: Vec::new(),
             full_names: Vec::new(),

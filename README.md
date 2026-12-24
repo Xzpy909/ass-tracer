@@ -15,8 +15,8 @@ It reads subtitles and draws them as a picture to lay over the video:
 - [x] Text with outlines, shadows and boxes, simple drawings, fades and movement
 - [x] Its own reading of TrueType and OpenType fonts, with ligatures
 - [x] `\t`, karaoke, rotation, slant, blur, clipping with a drawing, `Banner` and `Scroll`
+- [x] Text that stays the same is not drawn again, and several events are drawn at the same time
 - [ ] Kerning, right-to-left and other complex scripts, vertical text
-- [ ] Speed: every frame is drawn from scratch
 
 ## Use
 
@@ -30,6 +30,8 @@ renderer.add_font(&std::fs::read("fallback.ttf")?);
 // Premultiplied RGBA for the moment 12.5 seconds into the video.
 let frame = renderer.render(&script, 12_500);
 ```
+
+Keep the renderer from frame to frame, because it remembers what it has drawn. `render_if_changed` returns `None` when the last picture is still right, so that the app does not have to upload it again.
 
 Fonts are never loaded from the system: the app decides which ones to add.
 
