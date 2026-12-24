@@ -3,6 +3,7 @@
 mod draw;
 mod format;
 mod layout;
+mod project;
 
 use std::collections::HashMap;
 
@@ -26,9 +27,8 @@ pub struct Frame {
 /// Draws subtitles.
 ///
 /// Fonts have to be given with [`Renderer::add_font`]; nothing is loaded from
-/// the system. What is not drawn yet: `\t`, karaoke, blur, rotation and shear,
-/// clipping with a drawing, the `Effect` field, and scripts that are written
-/// from right to left or need more than ligatures.
+/// the system. What is not drawn yet: kerning, vertical text, and scripts that
+/// are written from right to left or need more than ligatures.
 ///
 /// Colours are those of the script. Players usually have to adapt them to the
 /// video when the script has a `YCbCr Matrix` header.
@@ -51,6 +51,9 @@ struct Scale {
     y: f64,
     border_x: f64,
     border_y: f64,
+    /// Pixels per pixel of the video that the script was made for.
+    blur_x: f64,
+    blur_y: f64,
     /// By how much wider everything has to be than its height suggests.
     aspect: f64,
 }
@@ -146,6 +149,8 @@ impl Renderer {
             y,
             border_x: if scaled { x } else { video_x },
             border_y: if scaled { y } else { video_y },
+            blur_x: video_x,
+            blur_y: video_y,
             aspect: if video.is_some() {
                 video_x / video_y
             } else {
@@ -212,7 +217,7 @@ trait Movable {
 impl Movable for [(&Event, Layout)] {
     fn for_each_movable(&mut self, mut action: impl FnMut(i32, &mut Layout)) {
         for (event, layout) in self {
-            if !layout.positioned && layout.area.width() > 0 && layout.area.height() > 0 {
+            if layout.content.movable && layout.area.width() > 0 && layout.area.height() > 0 {
                 action(event.read_order, layout);
             }
         }

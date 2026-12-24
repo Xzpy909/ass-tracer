@@ -108,14 +108,16 @@ pub enum Tag<'a> {
     /// `\fad(in,out)`: durations in milliseconds.
     FadeInOut { fade_in: i32, fade_out: i32 },
     /// `\fade` with seven values: three transparencies from 0 to 255, and
-    /// four times in milliseconds from the event's start.
+    /// four times in milliseconds from the event's start. If the first and
+    /// last time are -1, the third counts back from the event's end.
     Fade { alpha: [i32; 3], time: [i32; 4] },
     /// `\clip`, or `\iclip` where `inverse` is true and the inside is hidden.
     Clip { inverse: bool, shape: ClipShape },
-    /// `\t`: change gradually to the given tags. `time` is the start and end in
-    /// milliseconds from the event's start, or the whole event without it.
+    /// `\t`: change gradually to the given tags. The times are in milliseconds
+    /// from the event's start, and an `end` of zero means the event's end.
     Transform {
-        time: Option<(i32, i32)>,
+        start: i32,
+        end: i32,
         accel: f64,
         tags: Vec<Tag<'a>>,
     },
@@ -405,16 +407,21 @@ fn parse_tag<'a>(name: &str, inline: &'a str, mut args: Args<'a>, depth: u32) ->
                 return None;
             }
             let body = args.values.pop()?;
-            let (time, accel) = match args.values[..] {
-                [] => (None, 1.0),
-                [accel] => (None, float(accel)),
-                [a, b] => (time_span(int(a), int(b)), 1.0),
-                [a, b, accel] => (time_span(int(a), int(b)), float(accel)),
+            let (start, end, accel) = match args.values[..] {
+                [] => (0, 0, 1.0),
+                [accel] => (0, 0, float(accel)),
+                [a, b] => (int(a), int(b), 1.0),
+                [a, b, accel] => (int(a), int(b), float(accel)),
                 _ => return None,
             };
             let mut tags = Vec::new();
             parse_tags(body, depth + 1, &mut tags);
-            return Some(Tag::Transform { time, accel, tags });
+            return Some(Tag::Transform {
+                start,
+                end,
+                accel,
+                tags,
+            });
         }
         _ => {}
     }
@@ -506,9 +513,10 @@ fn centiseconds(value: f64) -> i32 {
     (value * 10.0) as i32
 }
 
-/// Puts two times in order. Two zeros mean that no time was given.
+/// Puts two times in order. If none is above zero, it is as if they were not
+/// given.
 fn time_span(a: i32, b: i32) -> Option<(i32, i32)> {
-    (a != 0 || b != 0).then_some((a.min(b), a.max(b)))
+    (a > 0 || b > 0).then_some((a.min(b), a.max(b)))
 }
 
 #[cfg(test)]
@@ -745,8 +753,9 @@ mod tests {
 
     #[test]
     fn transforms() {
-        let t = |time, accel| Tag::Transform {
-            time,
+        let t = |start, end, accel| Tag::Transform {
+            start,
+            end,
             accel,
             tags: vec![Tag::RotateZ(Some(90.0)), Tag::ShearX(Some(1.0))],
         };
@@ -755,10 +764,10 @@ mod tests {
                 r"\t(\frz90\fax1)\t(2,\fr90\fax1)\t(100,200,\frz90\fax1)\t(100,200,0.5,\frz90\fax1"
             ),
             [
-                t(None, 1.0),
-                t(None, 2.0),
-                t(Some((100, 200)), 1.0),
-                t(Some((100, 200)), 0.5),
+                t(0, 0, 1.0),
+                t(0, 0, 2.0),
+                t(100, 200, 1.0),
+                t(100, 200, 0.5),
             ]
         );
         assert_eq!(tags(r"\t(1,2)\t\t()"), []);
@@ -770,7 +779,8 @@ mod tests {
             tags(r"\t(\clip(0,0,9,9)\i1)"),
             [
                 Tag::Transform {
-                    time: None,
+                    start: 0,
+                    end: 0,
                     accel: 1.0,
                     tags: vec![Tag::Clip {
                         inverse: false,
@@ -831,7 +841,8 @@ mod tests {
                 TextItem::Tag(Tag::Drawing(0)),
                 TextItem::Text("text"),
                 TextItem::Tag(Tag::Transform {
-                    time: None,
+                    start: 0,
+                    end: 0,
                     accel: 1.0,
                     tags: vec![Tag::Drawing(1)]
                 }),

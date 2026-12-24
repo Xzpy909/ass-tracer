@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 
 use super::Scale;
-use super::format::{Content, Format, Symbol};
+use super::format::{Content, Format, Item, Karaoke, Symbol};
 use crate::drawing::{DrawCommand, Point};
 use crate::font::{Font, FontSet};
 use crate::path::{Bounds, Path};
 use crate::raster::Area;
-use crate::script::{Event, Script, WrapStyle};
+use crate::script::{Effect, Event, Script, WrapStyle};
+use crate::tags::KaraokeKind;
 
 /// The slope that stands in for a missing italic font.
 const SLANT: f64 = 0.2125;
@@ -45,6 +46,21 @@ pub(super) struct Glyph {
     symbol: char,
     /// Space at the start or end of a line.
     pub(super) skip: bool,
+    /// Whether it is drawn apart from the one before.
+    pub(super) starts_run: bool,
+    karaoke: Karaoke,
+    pub(super) highlight: Option<Highlight>,
+}
+
+/// How far karaoke has come.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Highlight {
+    pub(super) kind: KaraokeKind,
+    /// Everything up to this distance from the glyph has been reached. It is
+    /// infinite when that is all or nothing.
+    pub(super) reached: f64,
+    /// Whether it is the right side that has been reached.
+    pub(super) reversed: bool,
 }
 
 /// An event, ready to be drawn.
@@ -52,11 +68,11 @@ pub(super) struct Glyph {
 pub(super) struct Layout {
     pub(super) content: Content,
     pub(super) glyphs: Vec<Glyph>,
-    /// The first glyph of each line.
-    pub(super) lines: Vec<usize>,
     pub(super) scale: Scale,
-    /// Whether the script says where to put it.
-    pub(super) positioned: bool,
+    /// The point that rotations turn around.
+    pub(super) center: Point,
+    /// The rows of the screen that scrolling text appears in.
+    pub(super) rows: Option<(i32, i32)>,
     /// Whether it moves up to avoid others, rather than down.
     pub(super) moves_up: bool,
     /// The space it takes up.
@@ -92,7 +108,15 @@ impl Layout {
         scale: Scale,
     ) -> Option<Self> {
         let style = script.style(&event.style);
-        let content = Content::new(script, event, &style, time);
+        let mut content = Content::new(script, event, &style, time);
+        let effect = event.effect();
+        if effect.is_some() {
+            content.movable = false;
+        }
+        let banner = matches!(effect, Some(Effect::Banner { .. }));
+        if banner {
+            content.wrap = WrapStyle::None;
+        }
         let mut glyphs = shape(&content, fonts, scale)?;
 
         let (play_x, play_y) = script.info.play_res();
@@ -106,8 +130,18 @@ impl Layout {
         let lines = wrap(&mut glyphs, width, content.wrap);
         trim(&mut glyphs, &lines);
         let height = place_lines(&mut glyphs, &lines);
+        highlight(&mut glyphs, &content.formats, (time - event.start) as f64);
         let (column, row) = ((content.alignment - 1) % 3, (content.alignment - 1) / 3);
         align(&mut glyphs, &lines, width, column);
+        if banner {
+            // It starts at its left edge, whatever the alignment.
+            let edge = glyphs
+                .iter()
+                .filter(|glyph| !glyph.skip)
+                .map(|glyph| glyph.x);
+            let edge = edge.fold(f64::INFINITY, f64::min);
+            glyphs.iter_mut().for_each(|glyph| glyph.x -= edge);
+        }
 
         // The rectangle around the text, where the first baseline is at zero.
         let top = -height.first_ascent;
@@ -120,9 +154,10 @@ impl Layout {
         }
         let (x_min, x_max) = x_range.unwrap_or_default();
 
-        let (x, y) = if let Some(p) = content.position {
-            let anchor_x = [x_min, f64::midpoint(x_min, x_max), x_max][usize::from(column)];
-            let anchor_y = [bottom, f64::midpoint(top, bottom), top][usize::from(row)];
+        let column_x = if banner { 0 } else { column };
+        let anchor_x = [x_min, f64::midpoint(x_min, x_max), x_max][usize::from(column_x)];
+        let anchor_y = [bottom, f64::midpoint(top, bottom), top][usize::from(row)];
+        let (mut x, mut y) = if let Some(p) = content.position {
             (across(p.x) - anchor_x, p.y * scale.y - anchor_y)
         } else {
             let y = match row {
@@ -132,6 +167,55 @@ impl Layout {
             };
             (left, y)
         };
+        let mut rows = None;
+        let elapsed = (time - event.start) as f64;
+        // Scrolling is never faster than one pixel of the video at a time.
+        let shift =
+            |delay: i32, unit: f64| elapsed / ((f64::from(delay) / unit).max(1.0).floor() * unit);
+        match effect {
+            Some(Effect::Banner {
+                delay,
+                left_to_right,
+            }) => {
+                let shift = shift(delay, scale.blur_x.recip() * scale.x);
+                x = if left_to_right {
+                    across(shift) - (x_max - x_min)
+                } else {
+                    across(f64::from(play_x) - shift)
+                };
+            }
+            Some(Effect::Scroll {
+                up,
+                top: from,
+                bottom: to,
+                delay,
+            }) => {
+                let shift = shift(delay, scale.blur_y.recip() * scale.y);
+                let to = if from == 0 && to == 0 {
+                    f64::from(play_y)
+                } else {
+                    f64::from(to)
+                };
+                y = if up {
+                    (to - shift) * scale.y - top
+                } else {
+                    (f64::from(from) + shift) * scale.y - bottom
+                };
+                rows = Some(((f64::from(from) * scale.y) as i32, (to * scale.y) as i32));
+            }
+            None => {}
+        }
+        let center = content.origin.map_or(
+            Point {
+                x: x + anchor_x,
+                y: y + anchor_y,
+            },
+            |origin| Point {
+                x: across(origin.x),
+                y: origin.y * scale.y,
+            },
+        );
+        slope(&mut glyphs, &lines, &content.formats);
         for glyph in &mut glyphs {
             glyph.x += x;
             glyph.y += y;
@@ -161,12 +245,12 @@ impl Layout {
             y1: y0.saturating_add((height.total + border_top + border_bottom) as i32),
         };
         Some(Self {
-            positioned: content.position.is_some(),
             moves_up: row == 0,
             content,
             glyphs,
-            lines,
             scale,
+            center,
+            rows,
             area,
         })
     }
@@ -175,6 +259,7 @@ impl Layout {
     pub(super) fn shift(&mut self, by: i32) {
         self.area.y0 += by;
         self.area.y1 += by;
+        self.center.y += f64::from(by);
         for glyph in &mut self.glyphs {
             glyph.y += f64::from(by);
         }
@@ -195,17 +280,30 @@ fn shape(content: &Content, fonts: &FontSet, scale: Scale) -> Option<Vec<Glyph>>
         chosen.insert((format, c), font);
         Some(font)
     };
-    let mut glyphs: Vec<Glyph> = Vec::with_capacity(content.symbols.len());
+    let mut glyphs: Vec<Glyph> = Vec::with_capacity(content.items.len());
     // The font of each glyph that has one, for finding runs.
     let mut run: Vec<(u16, usize)> = Vec::new();
     let mut run_font = None;
-    for (i, (symbol, index)) in content.symbols.iter().enumerate() {
+    let mut last_kind = None;
+    for (i, item) in content.items.iter().enumerate() {
+        let Item {
+            symbol,
+            format: index,
+            karaoke,
+        } = item;
         let format = &content.formats[*index];
+        let is_drawing = |item: &Item| matches!(item.symbol, Symbol::Drawing { .. });
+        let starts_run = i == 0
+            || glyphs[i - 1].format != *index
+            || is_drawing(item)
+            || is_drawing(&content.items[i - 1])
+            || karaoke.duration != 0
+            || (karaoke.kind.is_some() && karaoke.kind != last_kind);
+        last_kind = karaoke.kind.or(last_kind);
         match symbol {
             Symbol::Char(c) => {
                 let font = font_for(*index, *c);
-                let same = i > 0 && glyphs[i - 1].format == *index && run_font == font;
-                if !same || *c == '\n' {
+                if starts_run || run_font != font || *c == '\n' {
                     finish_run(&mut run, run_font, content, fonts, scale, &mut glyphs);
                     run_font = font;
                 }
@@ -220,6 +318,9 @@ fn shape(content: &Content, fonts: &FontSet, scale: Scale) -> Option<Vec<Glyph>>
                     edges: (0.0, 0.0),
                     symbol: *c,
                     skip: false,
+                    starts_run,
+                    karaoke: *karaoke,
+                    highlight: None,
                 };
                 if let Some(index) = font {
                     let font = fonts.get(index);
@@ -247,6 +348,7 @@ fn shape(content: &Content, fonts: &FontSet, scale: Scale) -> Option<Vec<Glyph>>
                     },
                     *baseline_offset,
                     *index,
+                    *karaoke,
                 ));
             }
         }
@@ -295,12 +397,39 @@ fn finish_run(
     let size = format.font_scale(font, scale);
     for (id, i) in run.drain(..) {
         let glyph = &mut glyphs[i];
+        // What nobody should see must not become an empty box if the font
+        // does not have it.
+        let blank = match glyph.symbol {
+            '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' => Some(0.0),
+            '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' => Some(0.0),
+            c if id == 0 => space_width(c),
+            _ => None,
+        };
+        if let Some(width) = blank {
+            glyph.advance = round(width * font.units_per_em * size * format.scale.x);
+            continue;
+        }
         glyph.advance = round(font.advance(id) * size * format.scale.x);
         glyph.shape = Shape::Glyph { font: index, id };
         if let Some(bounds) = glyph_path(font, id, format, scale).bounds() {
             glyph.edges = (bounds.min.x, bounds.max.x);
         }
     }
+}
+
+/// How wide a special space is, compared to the font size.
+fn space_width(c: char) -> Option<f64> {
+    Some(match c {
+        '\u{2001}' | '\u{2003}' | '\u{3000}' => 1.0,
+        '\u{2000}' | '\u{2002}' | '\u{2007}' => 1.0 / 2.0,
+        '\u{2004}' => 1.0 / 3.0,
+        '\u{a0}' | '\u{2005}' | '\u{2008}' => 1.0 / 4.0,
+        '\u{205f}' => 4.0 / 18.0,
+        '\u{2009}' => 1.0 / 5.0,
+        '\u{2006}' | '\u{202f}' => 1.0 / 6.0,
+        '\u{200a}' => 1.0 / 16.0,
+        _ => return None,
+    })
 }
 
 /// The shape of a glyph in pixels, with its baseline starting at zero.
@@ -328,7 +457,13 @@ pub(super) fn glyph_path(font: &Font, id: u16, format: &Format, scale: Scale) ->
     path.placed(factor, Point::default())
 }
 
-fn drawing(commands: &[DrawCommand], scale: Point, baseline_offset: f64, format: usize) -> Glyph {
+fn drawing(
+    commands: &[DrawCommand],
+    scale: Point,
+    baseline_offset: f64,
+    format: usize,
+    karaoke: Karaoke,
+) -> Glyph {
     let path = Path::from_drawing(commands);
     // Points that the pen only moves to count for the size as well.
     let mut all = path.clone();
@@ -354,6 +489,9 @@ fn drawing(commands: &[DrawCommand], scale: Point, baseline_offset: f64, format:
         edges: (bounds.min.x * scale.x, bounds.max.x * scale.x),
         symbol: '\u{fffc}',
         skip: false,
+        starts_run: true,
+        karaoke,
+        highlight: None,
     }
 }
 
@@ -450,6 +588,91 @@ fn trim(glyphs: &mut [Glyph], lines: &[usize]) {
             .rev()
             .take_while(blank)
             .for_each(|g| g.skip = true);
+        if let Some(first) = line.iter_mut().find(|glyph| !glyph.skip) {
+            first.starts_run = true;
+        }
+    }
+}
+
+/// Finds out how far karaoke has come in each run. The time is counted from the
+/// start of the event.
+///
+/// A syllable ends where its run ends. If the look changes inside of it, the
+/// rest counts as a new syllable that lasts no time.
+fn highlight(glyphs: &mut [Glyph], formats: &[Format], now: f64) {
+    let mut kind = None;
+    let mut time = 0i64;
+    for run in glyphs.chunk_by_mut(|_, next| !next.starts_run) {
+        let Karaoke {
+            duration,
+            skip,
+            restart,
+            ..
+        } = run[0].karaoke;
+        kind = run[0].karaoke.kind.or(kind);
+        let Some(kind) = kind else {
+            continue;
+        };
+        if restart {
+            time = 0;
+        }
+        let start = time + i64::from(skip);
+        let end = start + i64::from(duration);
+        time = end;
+        // Tags that did not start a run only move the next one.
+        let mut later = 0;
+        for glyph in &run[1..] {
+            if glyph.karaoke.restart {
+                time = 0;
+                later = 0;
+            }
+            later += i64::from(glyph.karaoke.skip);
+        }
+        time += later;
+
+        let (start, end) = (start as f64, end as f64);
+        let mut reversed = false;
+        let reached = if now < start {
+            f64::NEG_INFINITY
+        } else if kind != KaraokeKind::Sweep || now >= end {
+            f64::INFINITY
+        } else {
+            let first = run.iter().find(|glyph| !glyph.skip).unwrap_or(&run[0]);
+            let last = run.iter().rfind(|glyph| !glyph.skip);
+            let last = last.unwrap_or(&run[run.len() - 1]);
+            let mut part = (now - start) / (end - start);
+            // Upside down text is still read from left to right.
+            let turned = formats[run[0].format].rotation[2] % 360.0;
+            if turned > 90.0 && turned < 270.0 {
+                reversed = true;
+                part = 1.0 - part;
+            }
+            first.x + (last.x + last.advance - first.x) * part
+        };
+        for glyph in run {
+            glyph.highlight = Some(Highlight {
+                kind,
+                reached: reached - glyph.x,
+                reversed,
+            });
+        }
+    }
+}
+
+/// Lets the baseline of each run rise or fall with its vertical slant.
+fn slope(glyphs: &mut [Glyph], lines: &[usize], formats: &[Format]) {
+    for range in ranges(lines, glyphs.len()) {
+        let mut down = 0.0;
+        for glyph in &mut glyphs[range] {
+            if glyph.starts_run {
+                down = 0.0;
+            }
+            let format = &formats[glyph.format];
+            glyph.y += down;
+            if !glyph.skip && format.scale.x > 0.0 {
+                down += format.shear.y * format.scale.y / format.scale.x * glyph.advance;
+            }
+        }
     }
 }
 

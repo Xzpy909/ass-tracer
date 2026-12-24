@@ -226,6 +226,130 @@ fn missing_fonts() {
 }
 
 /// Damages the font and the text. Nothing may panic or hang.
+/// The bounds of everything that is not empty.
+fn ink(frame: &Frame) -> [u32; 4] {
+    let mut all = frame.clone();
+    for pixel in all.pixels.chunks_exact_mut(4) {
+        pixel.fill(if pixel[3] > 100 { 255 } else { 0 });
+    }
+    bounds(&all, WHITE).unwrap()
+}
+
+#[test]
+fn rotation() {
+    // Around its corner at 100, 50, the letter would be from 101 to 109 and
+    // from 51 to 58.
+    let turned = |tags: &str| ink(&render(PLAIN, &[&format!(r"{{\pos(100,50){tags}}}a")]));
+    assert_eq!(turned(""), [101, 51, 109, 58]);
+    // Positive angles turn against the clock.
+    assert_eq!(turned(r"\frz90"), [101, 41, 108, 49]);
+    assert_eq!(turned(r"\frz180"), [91, 42, 99, 49]);
+    assert_eq!(turned(r"\frz90\org(100,60)"), [91, 51, 98, 59]);
+    // The other two axes mirror it.
+    assert_eq!(turned(r"\fry180"), [91, 51, 99, 58]);
+    assert_eq!(turned(r"\frx180"), [101, 42, 109, 49]);
+    // Seen from the side there is nothing left, and what is further away is
+    // smaller: 45 pixels from the corner become 45 * 312.5 / (312.5 + 78).
+    let [x0, _, x1, _] = turned(r"\fs100\fry60");
+    assert_eq!((x0, x1), (105, 136));
+    let [_, y0, _, y1] = turned(r"\fs50\frx-45");
+    let [_, z0, _, z1] = turned(r"\fs50\frx45");
+    assert!(y1 - y0 != z1 - z0);
+}
+
+#[test]
+fn slant() {
+    let slanted = |tags: &str| ink(&render(PLAIN, &[&format!(r"{{\pos(100,50){tags}}}ab")]));
+    assert_eq!(slanted(""), [101, 51, 119, 58]);
+    let [x0, y0, x1, y1] = slanted(r"\fax1");
+    assert_eq!((y0, y1), (51, 58));
+    assert!(x1 - x0 > 23, "{x0} {x1}");
+    let [_, y0, _, y1] = slanted(r"\fay0.5");
+    assert!(y0 >= 51 && y1 >= 66, "{y0} {y1}");
+}
+
+#[test]
+fn blur() {
+    let sum = |frame: &Frame| -> u32 { frame.pixels.chunks(4).map(|p| u32::from(p[3])).sum() };
+    let sharp = render(PLAIN, &[r"{\pos(100,50)\fs20}a"]);
+    for tag in [r"\blur3", r"\be3"] {
+        let soft = render(PLAIN, &[&format!(r"{{\pos(100,50)\fs20{tag}}}a")]);
+        assert!(pixel(&soft, 101, 60)[3] > 0, "{tag}");
+        assert!(pixel(&soft, 102, 52)[3] < 200, "{tag}");
+        // It spreads out, but it stays about the same amount.
+        assert!(sum(&soft).abs_diff(sum(&sharp)) < sum(&sharp) / 15, "{tag}");
+    }
+    // With an outline, only that one is soft.
+    let frame = render("1,2,0,7,10,10,10", &[r"{\pos(100,50)\blur3}a"]);
+    assert_eq!(bounds(&frame, WHITE), Some([101, 51, 109, 58]));
+}
+
+#[test]
+fn gradual_changes() {
+    let at = |time: i64, text: &str| ink(&renderer().render(&script(PLAIN, &[text]), time));
+    let text = r"{\pos(100,50)\t(2000,6000,\fs30)}a";
+    assert_eq!(at(1000, text), [101, 51, 109, 58]);
+    assert_eq!(at(4000, text), [102, 52, 118, 66]);
+    assert_eq!(at(7000, text), [103, 53, 127, 74]);
+}
+
+#[test]
+fn karaoke() {
+    let black = [0, 0, 0, 255];
+    let at = |time: i64, text: &str| {
+        let frame = renderer().render(&script("1,1,0,7,10,10,10", &[text]), time);
+        let edges = |color| bounds(&frame, color).map(|[x0, _, x1, _]| (x0, x1));
+        (edges(WHITE), edges(black), edges(RED).is_some())
+    };
+    let text = r"{\2c&H0&\k100}a{\k200}b";
+    assert_eq!(at(500, text), (Some((11, 19)), Some((21, 29)), true));
+    assert_eq!(at(1500, text), (Some((11, 29)), None, true));
+    let text = r"{\2c&H0&\kt100\kf200}ab";
+    assert_eq!(at(500, text), (None, Some((11, 29)), true));
+    assert_eq!(at(2000, text), (Some((11, 19)), Some((21, 29)), true));
+    assert_eq!(at(3500, text), (Some((11, 29)), None, true));
+    let text = r"{\2c&H0&\kt100\ko200}a";
+    assert_eq!(at(500, text), (None, Some((11, 19)), false));
+    assert_eq!(at(1500, text), (Some((11, 19)), None, true));
+}
+
+#[test]
+fn clipping_with_a_drawing() {
+    let square = r"m 15 0 l 25 0 25 100 15 100";
+    let frame = render(PLAIN, &[&format!(r"{{\clip({square})}}ab")]);
+    assert_eq!(bounds(&frame, WHITE), Some([15, 11, 25, 18]));
+    let frame = render(PLAIN, &[&format!(r"{{\iclip({square})}}ab")]);
+    assert_eq!(bounds(&frame, WHITE), Some([11, 11, 29, 18]));
+    assert_eq!(pixel(&frame, 17, 14), [0; 4]);
+}
+
+#[test]
+fn scrolling_text() {
+    let with = |effect: &str| {
+        let line = format!("Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,{effect},a");
+        let head = "[Script Info]\nPlayResX: 200\nPlayResY: 100\n[V4+ Styles]\nFormat: Name, \
+                    Fontname, Fontsize, PrimaryColour, Outline, Shadow, Alignment, \
+                    MarginV\nStyle: Default,Blocks,10,&H00FFFFFF,0,0,2,0\n[Events]\n";
+        let script = Script::parse(format!("{head}{line}\n").as_bytes());
+        bounds(&renderer().render(&script, 5000), WHITE)
+    };
+    // One pixel in 50 milliseconds, so 100 pixels.
+    assert_eq!(with("Banner;50"), Some([101, 91, 109, 98]));
+    assert_eq!(with("Banner;50;1"), Some([91, 91, 99, 98]));
+    assert_eq!(with("Scroll up;0;100;100"), Some([96, 51, 104, 58]));
+    assert_eq!(with("Scroll down;0;100;100"), Some([96, 41, 104, 48]));
+    // Only the rows from 54 to 90 are shown.
+    assert_eq!(with("Scroll up;54;90;125"), Some([96, 54, 104, 58]));
+}
+
+#[test]
+fn invisible_characters() {
+    // The font has none of these.
+    let frame = render(PLAIN, &["\u{200b}a\u{3000}\u{200d}b"]);
+    assert_eq!(pixel(&frame, 25, 15), [0; 4]);
+    assert_eq!(ink(&frame), [11, 11, 39, 18]);
+}
+
 #[test]
 fn damaged_input() {
     let mut state = 0x2545_f491_4f6c_dd1d_u64;
@@ -236,7 +360,7 @@ fn damaged_input() {
         (state % limit as u64) as usize
     };
     let good = font("Blocks");
-    let text = br"{\fs1e9\bord99999999\pos(-1e300,5)\fscx1e30}a\N{\p1}m 0 0 b 1 2 3 4 5 1e99 s 1 1 2 2 3 3 c{\p0\fs-5\clip(-5,2,99999999,3)}b {\r\b1\i1\shad-3\fsp-1e9}c";
+    let text = br"{\fs1e9\bord99999999\pos(-1e300,5)\fscx1e30}a\N{\p1}m 0 0 b 1 2 3 4 5 1e99 s 1 1 2 2 3 3 c{\p0\fs-5\clip(-5,2,99999999,3)}b {\r\b1\i1\shad-3\fsp-1e9\blur1e9\be999}c{\r\frx89\fry1e300\frz-7\org(1e9,-3)\kf900}d {\t(0,9000,-3,\fax1e200\fay-9\fs40\bord9\blur9)\t(\fscx0\clip(0,0,1,1))\ko5\kt-9}e\N{\r\clip(1,m 0 0 b 1 2 1e99 4 5 6)\k-5\an5\frx-90}f";
     for _ in 0..300 {
         let mut data = good.clone();
         for _ in 0..=random(4) {
