@@ -94,6 +94,35 @@ impl Mask {
         Self { area, data }
     }
 
+    /// The mask inside the limits.
+    pub(crate) fn cut(&self, limits: Area) -> Self {
+        let area = self.area.intersect(&limits);
+        if area == self.area || area.width() == 0 || area.height() == 0 {
+            return if area == self.area {
+                self.clone()
+            } else {
+                Self::default()
+            };
+        }
+        let rows = area.y0..area.y1;
+        Self {
+            area,
+            data: rows
+                .flat_map(|y| self.row(y, area.x0, area.x1).iter().copied())
+                .collect(),
+        }
+    }
+
+    /// The coverage of one pixel, which can be outside.
+    pub(crate) fn at(&self, x: i32, y: i32) -> u8 {
+        let Area { x0, y0, x1, y1 } = self.area;
+        if (x0..x1).contains(&x) && (y0..y1).contains(&y) {
+            self.row(y, x, x + 1)[0]
+        } else {
+            0
+        }
+    }
+
     /// The coverage of one row, for a range of columns inside the mask.
     pub(crate) fn row(&self, y: i32, x0: i32, x1: i32) -> &[u8] {
         let start = (y - self.area.y0) as usize * self.area.width();

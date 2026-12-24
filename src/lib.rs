@@ -23,6 +23,7 @@
 //! );
 //! ```
 
+mod blur;
 mod color;
 mod drawing;
 mod embedded;

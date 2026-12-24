@@ -9,12 +9,12 @@
 
 A library in Rust for ASS (Advanced SubStation Alpha) subtitles, with no dependencies and no unsafe code.
 
-It reads subtitles and draws them as a picture to lay over the video. The animated effects are only partly there:
+It reads subtitles and draws them as a picture to lay over the video:
 
 - [x] Parser: styles, timings, override tags, drawings, embedded fonts, Matroska packets, older SSA files
 - [x] Text with outlines, shadows and boxes, simple drawings, fades and movement
 - [x] Its own reading of TrueType and OpenType fonts, with ligatures
-- [ ] `\t`, karaoke, rotation, blur, clipping with a drawing, `Banner` and `Scroll`
+- [x] `\t`, karaoke, rotation, slant, blur, clipping with a drawing, `Banner` and `Scroll`
 - [ ] Kerning, right-to-left and other complex scripts, vertical text
 - [ ] Speed: every frame is drawn from scratch
 
