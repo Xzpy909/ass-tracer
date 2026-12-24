@@ -1,9 +1,9 @@
-//! Reading ASS (Advanced SubStation Alpha) and older SSA subtitles.
+//! Reading and drawing ASS (Advanced SubStation Alpha) and older SSA subtitles.
 //!
 //! [`Script::parse`] reads a whole file, or the header that Matroska stores
 //! for a subtitle track. [`Event::from_matroska`] reads one Matroska packet.
 //! [`parse_text`] splits the text of an event into plain text, line breaks,
-//! override tags and drawings.
+//! override tags and drawings. [`Renderer`] draws the events of a moment.
 //!
 //! Subtitles found in the wild are often a little broken, so nothing here
 //! fails: what cannot be understood is skipped, and [`Script::warnings`] says
@@ -26,13 +26,18 @@
 mod color;
 mod drawing;
 mod embedded;
+mod font;
 mod number;
+mod path;
+mod raster;
+mod render;
 mod script;
 mod tags;
 
 pub use color::{Color, Rgb};
 pub use drawing::{DrawCommand, Point, parse_drawing};
 pub use embedded::EmbeddedFile;
+pub use render::{Frame, Renderer};
 pub use script::{
     BorderStyle, Effect, Event, Script, ScriptInfo, Style, Warning, WarningKind, WrapStyle,
 };
