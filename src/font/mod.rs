@@ -1,0 +1,333 @@
+//! Reading TrueType and OpenType fonts.
+//!
+//! Fonts come from untrusted files, so every read is checked. What is missing
+//! or broken gives `None` or an empty glyph.
+
+mod cff;
+mod glyf;
+mod gsub;
+mod reader;
+mod set;
+
+use std::rc::Rc;
+
+use crate::path::Path;
+use cff::Cff;
+use reader::{i16_at, slice, u16_at, u32_at};
+pub(crate) use set::FontSet;
+
+/// Limits for broken or hostile fonts.
+const MAX_NAMES: u16 = 4096;
+const MAX_NAME_LENGTH: usize = 1024;
+
+/// One typeface of a font file. Measures are in font units, with y upwards.
+#[derive(Debug)]
+pub(crate) struct Font {
+    data: Rc<[u8]>,
+    tables: Vec<([u8; 4], usize, usize)>,
+    /// Family names, then full names and the PostScript name, in lowercase.
+    families: Vec<String>,
+    full_names: Vec<String>,
+    pub(crate) weight: u16,
+    pub(crate) italic: bool,
+    pub(crate) units_per_em: f64,
+    /// Height above and below the baseline, both normally positive.
+    pub(crate) ascent: f64,
+    pub(crate) descent: f64,
+    /// Middle and thickness of the line, if the font has one.
+    pub(crate) underline: Option<(f64, f64)>,
+    pub(crate) strike_out: Option<(f64, f64)>,
+    glyph_count: u16,
+    advance_count: usize,
+    long_offsets: bool,
+    cmap: Option<(usize, bool)>,
+    cff: Option<Cff>,
+}
+
+impl Font {
+    /// Reads all typefaces of a file, which can be a collection.
+    pub(crate) fn load(data: &[u8]) -> Vec<Self> {
+        let data: Rc<[u8]> = data.into();
+        if data.starts_with(b"ttcf") {
+            let count = u32_at(&data, 8).unwrap_or(0).min(256) as usize;
+            (0..count)
+                .filter_map(|i| Self::parse(&data, u32_at(&data, 12 + 4 * i)? as usize))
+                .collect()
+        } else {
+            Self::parse(&data, 0).into_iter().collect()
+        }
+    }
+
+    fn parse(data: &Rc<[u8]>, start: usize) -> Option<Self> {
+        let version = u32_at(data, start)?;
+        if ![0x0001_0000, 0x4f54_544f, 0x7472_7565].contains(&version) {
+            return None;
+        }
+        let count = u16_at(data, start + 4)?;
+        let tables = (0..usize::from(count))
+            .map_while(|i| {
+                let record = slice(data, start + 12 + 16 * i, 16)?;
+                let tag = record[..4].try_into().ok()?;
+                let offset = u32_at(record, 8)? as usize;
+                Some((tag, offset, u32_at(record, 12)? as usize))
+            })
+            .collect();
+        let mut font = Self {
+            data: Rc::clone(data),
+            tables,
+            families: Vec::new(),
+            full_names: Vec::new(),
+            weight: 400,
+            italic: false,
+            units_per_em: 1000.0,
+            ascent: 0.0,
+            descent: 0.0,
+            underline: None,
+            strike_out: None,
+            glyph_count: 0,
+            advance_count: 0,
+            long_offsets: false,
+            cmap: None,
+            cff: None,
+        };
+        font.read_measures()?;
+        font.read_names();
+        font.cmap = font.find_cmap();
+        font.cff = font.table(b"CFF ").and_then(Cff::parse);
+        Some(font)
+    }
+
+    /// The bytes of a table. A table that is cut off is still used.
+    fn table(&self, tag: &[u8; 4]) -> Option<&[u8]> {
+        let (_, start, len) = self.tables.iter().find(|(name, ..)| name == tag)?;
+        let end = start.saturating_add(*len).min(self.data.len());
+        self.data.get(*start..end)
+    }
+
+    fn read_measures(&mut self) -> Option<()> {
+        let head = self.table(b"head")?;
+        let units = f64::from(u16_at(head, 18).filter(|v| *v > 0)?);
+        let (y_min, y_max) = (i16_at(head, 38)?, i16_at(head, 42)?);
+        let mac_style = u16_at(head, 44)?;
+        let long_offsets = u16_at(head, 50) == Some(1);
+        let glyph_count = u16_at(self.table(b"maxp")?, 4)?;
+        let hhea = self.table(b"hhea")?;
+        let mut heights = (i16_at(hhea, 4)?, i16_at(hhea, 6)?.saturating_neg());
+        let advance_count = usize::from(u16_at(hhea, 34)?);
+        let mut weight = if mac_style & 1 != 0 { 700 } else { 400 };
+        let mut italic = mac_style & 2 != 0;
+        let mut strike_out = None;
+        let sum = |(a, b): (i16, i16)| i32::from(a) + i32::from(b);
+        if let Some(os2) = self.table(b"OS/2") {
+            if let Some(value) = u16_at(os2, 4).filter(|v| *v > 0) {
+                // Some old fonts count from 1 to 9.
+                weight = if value < 10 { value * 100 } else { value };
+            }
+            italic |= u16_at(os2, 62).unwrap_or(0) & 1 != 0;
+            strike_out = i16_at(os2, 26)
+                .zip(i16_at(os2, 28))
+                .filter(|(size, position)| *size > 0 && *position >= 0)
+                .map(|(size, position)| (f64::from(position), f64::from(size)));
+            // Subtitle sizes are based on the measures that Windows uses.
+            let windows = i16_at(os2, 74).zip(i16_at(os2, 76));
+            let typographic = i16_at(os2, 68).zip(i16_at(os2, 70));
+            if let Some(windows) = windows.filter(|v| sum(*v) != 0) {
+                heights = windows;
+            } else if sum(heights) == 0
+                && let Some((ascent, descent)) = typographic
+            {
+                heights = (ascent, descent.saturating_neg());
+            }
+        }
+        if sum(heights) <= 0 {
+            heights = (y_max, y_min.saturating_neg());
+        }
+        if sum(heights) <= 0 {
+            return None;
+        }
+        let underline = self.table(b"post").and_then(|post| {
+            let (position, size) = (i16_at(post, 8)?, i16_at(post, 10)?);
+            (position <= 0 && size > 0).then(|| (f64::from(position), f64::from(size)))
+        });
+        self.units_per_em = units;
+        self.long_offsets = long_offsets;
+        self.glyph_count = glyph_count;
+        self.advance_count = advance_count;
+        self.weight = weight;
+        self.italic = italic;
+        self.strike_out = strike_out;
+        self.underline = underline;
+        self.ascent = f64::from(heights.0);
+        self.descent = f64::from(heights.1);
+        Some(())
+    }
+
+    fn read_names(&mut self) {
+        let Some(table) = self.table(b"name") else {
+            return;
+        };
+        let count = usize::from(u16_at(table, 2).unwrap_or(0).min(MAX_NAMES));
+        let storage = usize::from(u16_at(table, 4).unwrap_or(0));
+        let (mut families, mut full_names) = (Vec::new(), Vec::new());
+        for i in 0..count {
+            let Some(record) = slice(table, 6 + 12 * i, 12) else {
+                break;
+            };
+            let field = |i: usize| usize::from(u16_at(record, 2 * i).unwrap_or(0));
+            let names = match field(3) {
+                1 | 16 => &mut families,
+                4 | 6 => &mut full_names,
+                _ => continue,
+            };
+            let length = field(4).min(MAX_NAME_LENGTH);
+            let Some(bytes) = slice(table, storage + field(5), length) else {
+                continue;
+            };
+            let name = if field(0) == 1 {
+                // Old Macintosh text, of which only ASCII is certain.
+                String::from_utf8(bytes.to_vec())
+                    .ok()
+                    .filter(|s| s.is_ascii())
+            } else {
+                let units = bytes
+                    .chunks_exact(2)
+                    .map(|b| u16::from_be_bytes([b[0], b[1]]));
+                char::decode_utf16(units).collect::<Result<_, _>>().ok()
+            };
+            if let Some(name) = name {
+                let name = name.to_lowercase();
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        self.families = families;
+        self.full_names = full_names;
+    }
+
+    /// Chooses the best table that maps characters to glyphs. The flag says
+    /// that it is for symbols, which sit in a private range.
+    fn find_cmap(&self) -> Option<(usize, bool)> {
+        let table = self.table(b"cmap")?;
+        let count = usize::from(u16_at(table, 2)?);
+        let mut best: Option<(u8, usize, bool)> = None;
+        for i in 0..count {
+            let Some(record) = slice(table, 4 + 8 * i, 8) else {
+                break;
+            };
+            let platform = (u16_at(record, 0)?, u16_at(record, 2)?);
+            let offset = u32_at(record, 4)? as usize;
+            let format = u16_at(table, offset);
+            let score = match (platform, format) {
+                ((3, 10) | (0, _), Some(12)) => 5,
+                ((3, 1), Some(4)) => 4,
+                ((0, _), Some(4 | 6)) => 3,
+                ((3, 0), Some(4)) => 2,
+                ((1, 0), Some(0 | 6)) => 1,
+                _ => continue,
+            };
+            if best.is_none_or(|(other, ..)| score > other) {
+                best = Some((score, offset, platform == (3, 0)));
+            }
+        }
+        best.map(|(_, offset, symbol)| (offset, symbol))
+    }
+
+    /// The glyph for a character, or `None` if the font does not have it.
+    pub(crate) fn glyph(&self, c: char) -> Option<u16> {
+        let (offset, symbol) = self.cmap?;
+        let table = self.table(b"cmap")?.get(offset..)?;
+        let code = u32::from(c);
+        let glyph = lookup(table, code).filter(|glyph| *glyph != 0);
+        if symbol && glyph.is_none() && code < 0x100 {
+            return lookup(table, 0xf000 + code).filter(|glyph| *glyph != 0);
+        }
+        glyph
+    }
+
+    /// How far the next glyph is from this one.
+    pub(crate) fn advance(&self, glyph: u16) -> f64 {
+        let index = usize::from(glyph).min(self.advance_count.saturating_sub(1));
+        let advance = self
+            .table(b"hmtx")
+            .and_then(|table| u16_at(table, 4 * index));
+        f64::from(advance.unwrap_or(0))
+    }
+
+    /// The shape of a glyph.
+    pub(crate) fn outline(&self, glyph: u16) -> Path {
+        if glyph >= self.glyph_count {
+            return Path::default();
+        }
+        match &self.cff {
+            Some(cff) => self
+                .table(b"CFF ")
+                .and_then(|table| cff.outline(table, glyph)),
+            None => self.glyf_outline(glyph),
+        }
+        .unwrap_or_default()
+    }
+}
+
+fn lookup(table: &[u8], code: u32) -> Option<u16> {
+    let small = u16::try_from(code).ok();
+    match u16_at(table, 0)? {
+        0 => slice(table, 6 + code as usize, 1)
+            .filter(|_| code < 256)
+            .map(|b| u16::from(b[0])),
+        4 => {
+            let code = small?;
+            let segments = usize::from(u16_at(table, 6)? / 2);
+            let ends = 14;
+            let starts = ends + 2 * segments + 2;
+            let deltas = starts + 2 * segments;
+            let offsets = deltas + 2 * segments;
+            let i = partition(segments, |i| {
+                u16_at(table, ends + 2 * i).is_some_and(|end| end < code)
+            });
+            let start = u16_at(table, starts + 2 * i).filter(|_| i < segments)?;
+            let from_start = code.checked_sub(start)?;
+            let delta = u16_at(table, deltas + 2 * i)?;
+            let position = offsets + 2 * i;
+            let offset = u16_at(table, position)?;
+            if offset == 0 {
+                return Some(code.wrapping_add(delta));
+            }
+            let glyph = u16_at(
+                table,
+                position + usize::from(offset) + 2 * usize::from(from_start),
+            )?;
+            (glyph != 0).then(|| glyph.wrapping_add(delta))
+        }
+        6 => {
+            let index = small?.checked_sub(u16_at(table, 6)?)?;
+            (index < u16_at(table, 8)?)
+                .then(|| u16_at(table, 10 + 2 * usize::from(index)))
+                .flatten()
+        }
+        12 => {
+            let groups = u32_at(table, 12)? as usize;
+            let i = partition(groups, |i| {
+                u32_at(table, 16 + 12 * i + 4).is_some_and(|end| end < code)
+            });
+            let group = slice(table, 16 + 12 * i, 12).filter(|_| i < groups)?;
+            let index = code.checked_sub(u32_at(group, 0)?)?;
+            u16::try_from(u32_at(group, 8)?.checked_add(index)?).ok()
+        }
+        _ => None,
+    }
+}
+
+/// The first index for which the condition is false.
+fn partition(len: usize, condition: impl Fn(usize) -> bool) -> usize {
+    let (mut low, mut high) = (0, len);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if condition(middle) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}

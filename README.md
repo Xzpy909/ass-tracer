@@ -9,23 +9,29 @@
 
 A library in Rust for ASS (Advanced SubStation Alpha) subtitles, with no dependencies and no unsafe code.
 
-It can read subtitles, but not draw them yet:
+It reads subtitles and draws them as a picture to lay over the video. The animated effects are only partly there:
 
 - [x] Parser: styles, timings, override tags, drawings, embedded fonts, Matroska packets, older SSA files
-- [ ] Text with outlines and shadows, with its own font loading and text shaping
-- [ ] Animated effects: fades, movement, `\t`, karaoke
+- [x] Text with outlines, shadows and boxes, simple drawings, fades and movement
+- [x] Its own reading of TrueType and OpenType fonts, with ligatures
+- [ ] `\t`, karaoke, rotation, blur, clipping with a drawing, `Banner` and `Scroll`
+- [ ] Kerning, right-to-left and other complex scripts, vertical text
+- [ ] Speed: every frame is drawn from scratch
 
 ## Use
 
 ```rust
-use ass_tracer::{Script, parse_text};
+use ass_tracer::{Renderer, Script};
 
 let script = Script::parse(&std::fs::read("subtitles.ass")?);
-for event in script.events.iter().filter(|event| !event.comment) {
-    let style = script.style(&event.style);
-    println!("{} ms, {}: {:?}", event.start, style.font_name, parse_text(&event.text));
-}
+let mut renderer = Renderer::new(1920, 1080);
+renderer.add_script_fonts(&script);
+renderer.add_font(&std::fs::read("fallback.ttf")?);
+// Premultiplied RGBA for the moment 12.5 seconds into the video.
+let frame = renderer.render(&script, 12_500);
 ```
+
+Fonts are never loaded from the system: the app decides which ones to add.
 
 For a subtitle track in a Matroska file, give `CodecPrivate` to `Script::parse` and each packet to `Event::from_matroska`.
 
@@ -34,6 +40,10 @@ To see what the parser makes of a file:
 ```
 cargo run --example dump subtitles.ass
 ```
+
+## Comparing with libass
+
+libass (ISC license) is the reference for how subtitles should look. Its source was read to learn the rules it follows, but no code was copied. The two programs in `tools` print and draw a script with an installed libass, in the same format as the examples `fields` and `render`. Letters are up to a few pixels apart in long lines, because libass rounds their widths and this library does not.
 
 ## License
 

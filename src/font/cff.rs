@@ -1,0 +1,447 @@
+//! Glyph shapes in the Compact Font Format, used by OpenType fonts with
+//! PostScript curves.
+
+use super::reader::{slice, u16_at};
+use crate::drawing::Point;
+use crate::path::Path;
+
+/// Limits that no real glyph reaches, against hostile fonts.
+const MAX_DEPTH: u32 = 10;
+const MAX_STEPS: u32 = 200_000;
+
+/// Where the objects of an index are: they are numbered from zero.
+#[derive(Clone, Copy, Debug, Default)]
+struct Index {
+    count: usize,
+    offset_size: usize,
+    offsets: usize,
+}
+
+#[derive(Debug)]
+pub(super) struct Cff {
+    glyphs: Index,
+    global: Index,
+    /// The local subroutines of each part of the font. There is one part,
+    /// unless the font is of the kind for Chinese, Japanese or Korean.
+    local: Vec<Index>,
+    select: Option<usize>,
+}
+
+impl Index {
+    /// Reads the index at the offset, and says where it ends.
+    fn parse(data: &[u8], offset: usize) -> Option<(Self, usize)> {
+        let count = usize::from(u16_at(data, offset)?);
+        if count == 0 {
+            return Some((Self::default(), offset + 2));
+        }
+        let index = Self {
+            count,
+            offset_size: usize::from(*data.get(offset + 2)?),
+            offsets: offset + 3,
+        };
+        if !(1..=4).contains(&index.offset_size) {
+            return None;
+        }
+        let end = index.position(data, count)?;
+        Some((index, end))
+    }
+
+    fn position(&self, data: &[u8], i: usize) -> Option<usize> {
+        let bytes = slice(data, self.offsets + i * self.offset_size, self.offset_size)?;
+        let offset = bytes.iter().fold(0, |n, b| n << 8 | usize::from(*b));
+        // Offsets count from the byte before the objects.
+        let objects = self.offsets + (self.count + 1) * self.offset_size;
+        (objects - 1).checked_add(offset)
+    }
+
+    fn get<'a>(&self, data: &'a [u8], i: usize) -> Option<&'a [u8]> {
+        if i >= self.count {
+            return None;
+        }
+        data.get(self.position(data, i)?..self.position(data, i + 1)?)
+    }
+}
+
+/// Finds the values of an entry in a dictionary.
+fn entry(dict: &[u8], wanted: u16) -> Option<Vec<f64>> {
+    let mut values = Vec::new();
+    let mut pos = 0;
+    while let Some(&byte) = dict.get(pos) {
+        pos += 1;
+        let next = |i: usize| dict.get(pos + i).copied().map(i32::from);
+        match byte {
+            0..=21 => {
+                let mut operator = u16::from(byte);
+                if byte == 12 {
+                    operator = 0x0c00 | u16::from(*dict.get(pos)?);
+                    pos += 1;
+                }
+                if operator == wanted {
+                    return Some(values);
+                }
+                values.clear();
+            }
+            28 => {
+                values.push(f64::from(u16_at(dict, pos)?.cast_signed()));
+                pos += 2;
+            }
+            29 => {
+                let bytes = slice(dict, pos, 4)?.try_into().ok()?;
+                values.push(f64::from(i32::from_be_bytes(bytes)));
+                pos += 4;
+            }
+            30 => {
+                let mut text = String::new();
+                'number: loop {
+                    let pair = *dict.get(pos)?;
+                    pos += 1;
+                    for digit in [pair >> 4, pair & 15] {
+                        match digit {
+                            0..=9 => text.push(char::from(b'0' + digit)),
+                            10 => text.push('.'),
+                            11 => text.push('e'),
+                            12 => text.push_str("e-"),
+                            14 => text.push('-'),
+                            _ => break 'number,
+                        }
+                    }
+                }
+                values.push(crate::number::float(&text));
+            }
+            32..=246 => values.push(f64::from(i32::from(byte) - 139)),
+            247..=250 => {
+                values.push(f64::from((i32::from(byte) - 247) * 256 + next(0)? + 108));
+                pos += 1;
+            }
+            251..=254 => {
+                values.push(f64::from(-(i32::from(byte) - 251) * 256 - next(0)? - 108));
+                pos += 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+impl Cff {
+    pub(super) fn parse(data: &[u8]) -> Option<Self> {
+        let header = usize::from(*data.get(2)?);
+        let (_, end) = Index::parse(data, header)?;
+        let (fonts, end) = Index::parse(data, end)?;
+        let (_, end) = Index::parse(data, end)?;
+        let (global, _) = Index::parse(data, end)?;
+        let top = fonts.get(data, 0)?;
+        let offset = |dict: &[u8], operator| Some(*entry(dict, operator)?.first()? as usize);
+        let (glyphs, _) = Index::parse(data, offset(top, 17)?)?;
+        let local = |dict: &[u8]| {
+            let private = entry(dict, 18)?;
+            let (size, start) = (*private.first()? as usize, *private.get(1)? as usize);
+            let relative = offset(slice(data, start, size)?, 19)?;
+            Some(Index::parse(data, start.checked_add(relative)?)?.0)
+        };
+        let (mut select, mut locals) = (None, Vec::new());
+        if let Some(array) = offset(top, 0x0c24) {
+            let (parts, _) = Index::parse(data, array)?;
+            select = offset(top, 0x0c25);
+            for i in 0..parts.count.min(256) {
+                locals.push(parts.get(data, i).and_then(local).unwrap_or_default());
+            }
+        } else {
+            locals.push(local(top).unwrap_or_default());
+        }
+        Some(Self {
+            glyphs,
+            global,
+            local: locals,
+            select,
+        })
+    }
+
+    /// Which part of the font a glyph belongs to.
+    fn part(&self, data: &[u8], glyph: u16) -> Option<usize> {
+        let Some(select) = self.select else {
+            return Some(0);
+        };
+        match *data.get(select)? {
+            0 => data
+                .get(select + 1 + usize::from(glyph))
+                .map(|v| usize::from(*v)),
+            3 => {
+                let count = usize::from(u16_at(data, select + 1)?);
+                let i = super::partition(count, |i| {
+                    u16_at(data, select + 3 + 3 * i).is_some_and(|first| first <= glyph)
+                });
+                data.get(select + 3 + 3 * i.checked_sub(1)? + 2)
+                    .map(|v| usize::from(*v))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn outline(&self, data: &[u8], glyph: u16) -> Option<Path> {
+        let part = self.part(data, glyph)?;
+        let mut machine = Machine {
+            data,
+            global: self.global,
+            local: self.local.get(part).copied().unwrap_or_default(),
+            stack: Vec::with_capacity(48),
+            pen: Point::default(),
+            path: Path::default(),
+            hints: 0,
+            width_seen: false,
+            steps: 0,
+        };
+        machine.run(self.glyphs.get(data, usize::from(glyph))?, 0);
+        Some(machine.path)
+    }
+}
+
+/// Follows the drawing program of a glyph.
+struct Machine<'a> {
+    data: &'a [u8],
+    global: Index,
+    local: Index,
+    stack: Vec<f64>,
+    pen: Point,
+    path: Path,
+    hints: usize,
+    width_seen: bool,
+    steps: u32,
+}
+
+enum Flow {
+    Continue,
+    Stop,
+}
+
+impl<'a> Machine<'a> {
+    fn step(&mut self, dx: f64, dy: f64) -> Point {
+        self.pen.x += dx;
+        self.pen.y += dy;
+        self.pen
+    }
+
+    fn line(&mut self, dx: f64, dy: f64) {
+        let p = self.step(dx, dy);
+        self.path.line_to(p);
+    }
+
+    fn curve(&mut self, d: [f64; 6]) {
+        let a = self.step(d[0], d[1]);
+        let b = self.step(d[2], d[3]);
+        let p = self.step(d[4], d[5]);
+        self.path.curve_to(a, b, p);
+    }
+
+    /// The first instruction can have the width of the glyph as an extra value.
+    fn drop_width(&mut self, has_extra: bool) {
+        if !self.width_seen {
+            self.width_seen = true;
+            if has_extra {
+                self.stack.remove(0);
+            }
+        }
+    }
+
+    fn count_hints(&mut self) {
+        self.drop_width(self.stack.len() % 2 == 1);
+        self.hints += self.stack.len() / 2;
+        self.stack.clear();
+    }
+
+    fn subroutine(&mut self, index: Index) -> Option<&'a [u8]> {
+        let bias = match index.count {
+            0..1240 => 107,
+            1240..33900 => 1131,
+            _ => 32768,
+        };
+        let number = self.stack.pop()? as i64 + bias;
+        index.get(self.data, usize::try_from(number).ok()?)
+    }
+
+    fn run(&mut self, code: &'a [u8], depth: u32) -> Flow {
+        self.execute(code, depth).unwrap_or(Flow::Stop)
+    }
+
+    fn execute(&mut self, code: &'a [u8], depth: u32) -> Option<Flow> {
+        let mut pos = 0;
+        while let Some(&byte) = code.get(pos) {
+            pos += 1;
+            self.steps += 1;
+            if self.steps > MAX_STEPS || depth > MAX_DEPTH || self.stack.len() > 513 {
+                return None;
+            }
+            let next = |i: usize| code.get(pos + i).copied().map(i32::from);
+            match byte {
+                28 => {
+                    self.stack.push(f64::from(u16_at(code, pos)?.cast_signed()));
+                    pos += 2;
+                    continue;
+                }
+                32..=246 => {
+                    self.stack.push(f64::from(i32::from(byte) - 139));
+                    continue;
+                }
+                247..=250 => {
+                    let value = (i32::from(byte) - 247) * 256 + next(0)? + 108;
+                    self.stack.push(f64::from(value));
+                    pos += 1;
+                    continue;
+                }
+                251..=254 => {
+                    let value = -(i32::from(byte) - 251) * 256 - next(0)? - 108;
+                    self.stack.push(f64::from(value));
+                    pos += 1;
+                    continue;
+                }
+                255 => {
+                    let bytes = slice(code, pos, 4)?.try_into().ok()?;
+                    self.stack
+                        .push(f64::from(i32::from_be_bytes(bytes)) / 65536.0);
+                    pos += 4;
+                    continue;
+                }
+                // Subroutines share the stack.
+                10 | 29 => {
+                    let index = if byte == 10 { self.local } else { self.global };
+                    let code = self.subroutine(index)?;
+                    if let Flow::Stop = self.execute(code, depth + 1)? {
+                        return Some(Flow::Stop);
+                    }
+                    continue;
+                }
+                11 => return Some(Flow::Continue),
+                14 => return Some(Flow::Stop),
+                1 | 3 | 18 | 23 => self.count_hints(),
+                19 | 20 => {
+                    self.count_hints();
+                    pos += self.hints.div_ceil(8);
+                }
+                21 | 22 | 4 => {
+                    let wanted = if byte == 21 { 2 } else { 1 };
+                    self.drop_width(self.stack.len() > wanted);
+                    let first = *self.stack.first()?;
+                    let p = match byte {
+                        21 => {
+                            let second = *self.stack.get(1)?;
+                            self.step(first, second)
+                        }
+                        22 => self.step(first, 0.0),
+                        _ => self.step(0.0, first),
+                    };
+                    self.path.move_to(p);
+                }
+                12 => {
+                    let operator = *code.get(pos)?;
+                    pos += 1;
+                    self.flex(operator)?;
+                }
+                _ => {
+                    let stack = std::mem::take(&mut self.stack);
+                    self.draw(byte, &stack);
+                    self.stack = stack;
+                }
+            }
+            self.stack.clear();
+        }
+        Some(Flow::Continue)
+    }
+
+    fn draw(&mut self, operator: u8, v: &[f64]) {
+        let six = |v: &[f64]| [v[0], v[1], v[2], v[3], v[4], v[5]];
+        match operator {
+            // rlineto
+            5 => v.chunks_exact(2).for_each(|d| self.line(d[0], d[1])),
+            // hlineto, vlineto
+            6 | 7 => {
+                for (i, d) in v.iter().enumerate() {
+                    if (i % 2 == 0) == (operator == 6) {
+                        self.line(*d, 0.0);
+                    } else {
+                        self.line(0.0, *d);
+                    }
+                }
+            }
+            // rrcurveto
+            8 => v.chunks_exact(6).for_each(|d| self.curve(six(d))),
+            // rcurveline
+            24 if v.len() >= 2 => {
+                let (curves, line) = v.split_at(v.len() - 2);
+                curves.chunks_exact(6).for_each(|d| self.curve(six(d)));
+                self.line(line[0], line[1]);
+            }
+            // rlinecurve
+            25 if v.len() >= 6 => {
+                let (lines, curve) = v.split_at(v.len() - 6);
+                lines.chunks_exact(2).for_each(|d| self.line(d[0], d[1]));
+                self.curve(six(curve));
+            }
+            // vvcurveto
+            26 => {
+                let (mut dx, v) = v.split_at(v.len() % 4);
+                for d in v.chunks_exact(4) {
+                    let first = dx.first().copied().unwrap_or(0.0);
+                    self.curve([first, d[0], d[1], d[2], 0.0, d[3]]);
+                    dx = &[];
+                }
+            }
+            // hhcurveto
+            27 => {
+                let (mut dy, v) = v.split_at(v.len() % 4);
+                for d in v.chunks_exact(4) {
+                    let first = dy.first().copied().unwrap_or(0.0);
+                    self.curve([d[0], first, d[1], d[2], d[3], 0.0]);
+                    dy = &[];
+                }
+            }
+            // vhcurveto, hvcurveto
+            30 | 31 => {
+                let count = v.len() / 4;
+                let last = if v.len() % 4 == 1 {
+                    v[v.len() - 1]
+                } else {
+                    0.0
+                };
+                for (i, d) in v.chunks_exact(4).enumerate() {
+                    let extra = if i + 1 == count { last } else { 0.0 };
+                    if (i % 2 == 0) == (operator == 31) {
+                        self.curve([d[0], 0.0, d[1], d[2], extra, d[3]]);
+                    } else {
+                        self.curve([0.0, d[0], d[1], d[2], d[3], extra]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The instructions for two curves that are almost a line.
+    fn flex(&mut self, operator: u8) -> Option<()> {
+        let v = std::mem::take(&mut self.stack);
+        let (first, second) = match (operator, &v[..]) {
+            // hflex
+            (34, &[a, b, c, d, e, f, g, ..]) => ([a, 0.0, b, c, d, 0.0], [e, 0.0, f, -c, g, 0.0]),
+            // flex
+            (35, v) if v.len() >= 12 => (v[..6].try_into().ok()?, v[6..12].try_into().ok()?),
+            // hflex1
+            (36, &[a, b, c, d, e, f, g, h, i, ..]) => {
+                ([a, b, c, d, e, 0.0], [f, 0.0, g, h, i, -(b + d + h)])
+            }
+            // flex1
+            (37, &[a, b, c, d, e, f, g, h, i, j, k, ..]) => {
+                let (dx, dy) = (a + c + e + g + i, b + d + f + h + j);
+                let (x, y) = if dx.abs() > dy.abs() {
+                    (k, -dy)
+                } else {
+                    (-dx, k)
+                };
+                ([a, b, c, d, e, f], [g, h, i, j, x, y])
+            }
+            // Arithmetic, which fonts have long stopped using.
+            _ => return None,
+        };
+        self.curve(first);
+        self.curve(second);
+        Some(())
+    }
+}
