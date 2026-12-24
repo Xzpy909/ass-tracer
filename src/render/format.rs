@@ -126,6 +126,10 @@ pub(super) struct Content {
     pub(super) shape_clip: Option<ShapeClip>,
     /// 0 is fully visible, 255 is invisible.
     pub(super) fade: u8,
+    /// Whether the letters decide in which direction the text goes, all
+    /// formatting aside.
+    pub(super) whole_text: bool,
+    pub(super) kerning: bool,
 }
 
 impl Content {
@@ -151,6 +155,8 @@ impl Content {
                 clip: None,
                 shape_clip: None,
                 fade: 0,
+                whole_text: style.encoding == -1,
+                kerning: script.info.kerning.unwrap_or(false),
             },
         };
         for item in parse_text(&event.text) {
@@ -417,9 +423,11 @@ impl State<'_> {
                     path: Path::from_drawing(commands).placed(scale, Point::default()),
                 });
             }
-            // The first one has already been dealt with when the text was
-            // split. The other only matters for right-to-left text.
-            Tag::Drawing(_) | Tag::Encoding(_) => {}
+            Tag::Encoding(encoding) => {
+                self.content.whole_text = encoding.unwrap_or(self.style.encoding) == -1;
+            }
+            // This has already been dealt with when the text was split.
+            Tag::Drawing(_) => {}
         }
     }
 }

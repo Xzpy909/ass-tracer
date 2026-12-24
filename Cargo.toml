@@ -3,7 +3,7 @@ name = "ass-tracer"
 version = "0.1.0"
 edition = "2024"
 description = "Parser and renderer for ASS (Advanced SubStation Alpha) subtitles"
-license = "MIT OR Apache-2.0"
+license = "(MIT OR Apache-2.0) AND Unicode-3.0"
 repository = "https://github.com/Xzpy909/ass-tracer"
 publish = false
 
