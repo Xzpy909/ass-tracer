@@ -70,26 +70,38 @@ impl Mask {
             return Self::default();
         }
         let (width, height) = (self.area.width(), self.area.height());
-        let empty = vec![0; width];
-        let row = |y: i32| {
+        // A row with its part that goes on to the next column, which makes it
+        // one pixel wider.
+        let mix = |y: i32, out: &mut [u32]| {
+            out.fill(0);
             let y = usize::try_from(y - self.area.y0)
                 .ok()
                 .filter(|y| *y < height);
-            y.map_or(&empty[..], |y| &self.data[y * width..(y + 1) * width])
+            let Some(y) = y else {
+                return;
+            };
+            let row = &self.data[y * width..(y + 1) * width];
+            for (out, v) in out.iter_mut().zip(row) {
+                *out = u32::from(*v) * (64 - right);
+            }
+            for (out, v) in out[1..].iter_mut().zip(row) {
+                *out += u32::from(*v) * right;
+            }
         };
+        let mut above = vec![0; width + 1];
+        let mut here = vec![0; width + 1];
+        mix(area.y0 - y - 1, &mut above);
+        let start = (area.x0 - x - self.area.x0) as usize;
+        let columns = start..start + area.width();
         let mut data = Vec::with_capacity(area.width() * area.height());
         for to_y in area.y0..area.y1 {
-            let (above, here) = (row(to_y - y - 1), row(to_y - y));
-            for to_x in area.x0..area.x1 {
-                let from = (to_x - x - self.area.x0) as usize;
-                let mix = |row: &[u8]| {
-                    let left = from.checked_sub(1).map_or(0, |i| u32::from(row[i]));
-                    let here = row.get(from).copied().map_or(0, u32::from);
-                    left * right + here * (64 - right)
-                };
-                let sum = mix(above) * down + mix(here) * (64 - down);
-                data.push(((sum + 2048) >> 12) as u8);
-            }
+            mix(to_y - y, &mut here);
+            let rows = above[columns.clone()].iter().zip(&here[columns.clone()]);
+            data.extend(rows.map(|(above, here)| {
+                let sum = above * down + here * (64 - down);
+                ((sum + 2048) >> 12) as u8
+            }));
+            std::mem::swap(&mut above, &mut here);
         }
         Self { area, data }
     }
@@ -162,10 +174,11 @@ pub(crate) fn fill(groups: &[&[Polygon]], limits: Area) -> Mask {
         data: vec![0; width * area.height()],
     };
     let mut edges = edges(groups, area);
-    edges.sort_unstable_by_key(|edge| edge.first);
+    edges.sort_unstable_by(|a, b| a.first.cmp(&b.first).then(a.x.total_cmp(&b.x)));
     let mut waiting = edges.into_iter().peekable();
+    // Always in order from left to right.
     let mut active: Vec<Edge> = Vec::new();
-    let mut crossings: Vec<(f64, i32, usize)> = Vec::new();
+    let mut merged: Vec<Edge> = Vec::new();
     // Changes in coverage from one pixel to the next.
     let mut changes = vec![0.0f32; width + 2];
     for (row, line) in mask.data.chunks_exact_mut(width).enumerate() {
@@ -173,20 +186,26 @@ pub(crate) fn fill(groups: &[&[Polygon]], limits: Area) -> Mask {
         let mut touched = false;
         for sample in top..top + SAMPLES {
             active.retain(|edge| edge.end > sample);
-            while let Some(edge) = waiting.next_if(|edge| edge.first <= sample) {
-                active.push(edge);
+            sort_nearly_sorted(&mut active);
+            if waiting.peek().is_some_and(|edge| edge.first <= sample) {
+                merged.clear();
+                let mut old = active.drain(..).peekable();
+                while let Some(edge) = waiting.next_if(|edge| edge.first <= sample) {
+                    while let Some(old) = old.next_if(|old| old.x <= edge.x) {
+                        merged.push(old);
+                    }
+                    merged.push(edge);
+                }
+                merged.extend(old);
+                std::mem::swap(&mut active, &mut merged);
             }
-            crossings.clear();
-            for edge in &mut active {
-                crossings.push((edge.x, edge.winding, edge.group));
-                edge.x += edge.slope;
-            }
-            crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             let mut windings = [0i32; 2];
             let mut start = 0.0;
-            for &(x, winding, group) in &crossings {
+            for edge in &mut active {
+                let x = edge.x;
+                edge.x += edge.slope;
                 let was_inside = windings != [0, 0];
-                windings[group] += winding;
+                windings[edge.group] += edge.winding;
                 let inside = windings != [0, 0];
                 if inside && !was_inside {
                     start = x;
@@ -206,6 +225,23 @@ pub(crate) fn fill(groups: &[&[Polygon]], limits: Area) -> Mask {
         }
     }
     mask
+}
+
+/// Sorts edges that change places with a neighbour at most now and then.
+fn sort_nearly_sorted(edges: &mut [Edge]) {
+    let mut swaps = 0;
+    for end in 1..edges.len() {
+        let mut i = end;
+        while i > 0 && edges[i - 1].x > edges[i].x {
+            edges.swap(i - 1, i);
+            i -= 1;
+            swaps += 1;
+        }
+        if swaps > 8 * edges.len() {
+            edges.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
+            return;
+        }
+    }
 }
 
 /// Records that everything between two points of a line is covered.

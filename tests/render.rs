@@ -351,6 +351,54 @@ fn invisible_characters() {
 }
 
 #[test]
+fn renderers_can_move_to_other_threads() {
+    fn check<T: Send + Sync>() {}
+    check::<Renderer>();
+}
+
+#[test]
+fn unchanged_pictures() {
+    let events = [
+        r"{\pos(20,20)}a",
+        r"{\pos(20,40)\kf500}ab{\t(4000,8000,\blur3)}cd",
+        r"{\fad(2000,0)\bord2\shad3}e",
+        r"{\move(10,60,150,60,6000,7000)\clip(m 0 0 l 90 0 0 90)}f",
+        r"{\pos(100,50)\t(3000,3500,\1c&HFF&\frz30)}g",
+        "h",
+    ];
+    let script = script("1,1,1,2,10,10,10", &events);
+    let mut renderer = renderer();
+    renderer.set_threads(4);
+    let mut last = None;
+    for time in (0..10_500).step_by(125) {
+        // One that knows nothing about earlier moments, except for the places
+        // of events, which are the same here all the time.
+        let mut fresh = self::renderer();
+        fresh.set_threads(1);
+        let fresh = fresh.render(&script, time);
+        match renderer.render_if_changed(&script, time) {
+            Some(frame) => {
+                assert!(frame == fresh, "{time}");
+                last = Some(frame);
+            }
+            None => assert!(last.as_ref() == Some(&fresh), "{time}"),
+        }
+    }
+    // Nothing is left to change after the end.
+    assert_eq!(renderer.render_if_changed(&script, 20_000), None);
+    let empty = renderer.render(&script, 20_000);
+    assert!(empty.pixels.iter().all(|v| *v == 0));
+    // During the last two seconds, everything stands still.
+    assert!(renderer.render_if_changed(&script, 8000).is_some());
+    assert_eq!(renderer.render_if_changed(&script, 9999), None);
+    // A new font can change everything.
+    renderer.add_font(&font("Other"));
+    assert_eq!(renderer.render_if_changed(&script, 9999), None);
+    renderer.set_video_size(100, 100);
+    assert!(renderer.render_if_changed(&script, 9999).is_some());
+}
+
+#[test]
 fn damaged_input() {
     let mut state = 0x2545_f491_4f6c_dd1d_u64;
     let mut random = |limit: usize| {

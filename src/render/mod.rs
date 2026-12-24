@@ -5,11 +5,15 @@ mod format;
 mod layout;
 mod project;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::num::NonZero;
+use std::sync::{Mutex, PoisonError};
+use std::thread;
 
 use crate::font::FontSet;
 use crate::raster::Area;
 use crate::script::{Event, Script};
+use draw::{Kept, Layer, Look, Masks};
 use layout::Layout;
 
 /// A picture to lay over the video.
@@ -41,10 +45,15 @@ pub struct Renderer {
     /// Where events were put that had to avoid others. They stay there as
     /// long as they are visible.
     places: HashMap<i32, Area>,
+    threads: usize,
+    /// What was drawn for each event that is visible.
+    kept: HashMap<i32, Kept>,
+    /// What the last picture was made of, if there was one.
+    layers: Option<Vec<Layer>>,
 }
 
 /// How script coordinates relate to pixels.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Scale {
     /// Pixels per unit of the script.
     x: f64,
@@ -70,6 +79,9 @@ impl Renderer {
             video_size: None,
             fonts: FontSet::default(),
             places: HashMap::new(),
+            threads: thread::available_parallelism().map_or(1, NonZero::get),
+            kept: HashMap::new(),
+            layers: None,
         }
     }
 
@@ -78,6 +90,13 @@ impl Renderer {
     /// scaled.
     pub fn set_video_size(&mut self, width: u32, height: u32) {
         self.video_size = Some((width, height)).filter(|(w, h)| *w > 0 && *h > 0);
+    }
+
+    /// Sets how many threads may draw at the same time. They only run during
+    /// calls, and only if several pieces of text have to be drawn. Without
+    /// this, it is one for each processor.
+    pub fn set_threads(&mut self, count: usize) {
+        self.threads = count.max(1);
     }
 
     /// Adds a TrueType or OpenType font, or a collection of them. Returns how
@@ -102,15 +121,50 @@ impl Renderer {
     }
 
     /// Draws everything that is visible at a time in milliseconds.
+    ///
+    /// What does not change from one call to the next is not made again, so it
+    /// is faster to keep the renderer than to create a new one.
     pub fn render(&mut self, script: &Script, time: i64) -> Frame {
+        let layers = self.layers(script, time);
+        let frame = self.paint(&layers);
+        self.layers = Some(layers);
+        frame
+    }
+
+    /// Like [`Renderer::render`], but returns `None` if the picture is the
+    /// same as the last one that either of the two has returned.
+    pub fn render_if_changed(&mut self, script: &Script, time: i64) -> Option<Frame> {
+        let layers = self.layers(script, time);
+        if self.layers.as_ref() == Some(&layers) {
+            return None;
+        }
+        let frame = self.paint(&layers);
+        self.layers = Some(layers);
+        Some(frame)
+    }
+
+    fn paint(&self, layers: &[Layer]) -> Frame {
+        let mut frame = Frame {
+            width: self.width,
+            height: self.height,
+            pixels: vec![0; self.width as usize * self.height as usize * 4],
+        };
+        for layer in layers {
+            layer.paint(&mut frame);
+        }
+        frame
+    }
+
+    fn layers(&mut self, script: &Script, time: i64) -> Vec<Layer> {
         let mut events: Vec<&Event> = script
             .events
             .iter()
             .filter(|event| !event.comment && event.start <= time && time < event.end)
             .collect();
         events.sort_by_key(|event| (event.layer, event.read_order));
-        self.places
-            .retain(|id, _| events.iter().any(|event| event.read_order == *id));
+        let visible: HashSet<i32> = events.iter().map(|event| event.read_order).collect();
+        self.places.retain(|id, _| visible.contains(id));
+        self.kept.retain(|id, _| visible.contains(id));
 
         let scale = self.scale(script);
         let mut layouts: Vec<(&Event, Layout)> = events
@@ -124,15 +178,51 @@ impl Renderer {
             self.avoid_collisions(layer);
         }
 
-        let mut frame = Frame {
-            width: self.width,
-            height: self.height,
-            pixels: vec![0; self.width as usize * self.height as usize * 4],
+        let screen = Area {
+            x0: 0,
+            y0: 0,
+            x1: self.width as i32,
+            y1: self.height as i32,
         };
-        for (_, layout) in &layouts {
-            layout.draw(&self.fonts, &mut frame);
+        let mut layers = Vec::new();
+        let mut kept: Vec<Kept> = layouts
+            .iter()
+            .map(|(event, layout)| {
+                let mut kept = self.kept.remove(&event.read_order).unwrap_or_default();
+                layout.update(screen, &mut kept);
+                kept
+            })
+            .collect();
+        self.make(kept.iter_mut().flat_map(Kept::missing).collect());
+        for ((event, layout), mut kept) in layouts.iter().zip(kept) {
+            layout.draw(screen, &mut kept, &mut layers);
+            self.kept.insert(event.read_order, kept);
         }
-        frame
+        layers
+    }
+
+    /// Makes masks, several at the same time if possible.
+    fn make(&self, jobs: Vec<(&Look, &mut Option<Masks>)>) {
+        let threads = self.threads.min(jobs.len());
+        let jobs = Mutex::new(jobs.into_iter());
+        let work = || {
+            loop {
+                let next = jobs.lock().unwrap_or_else(PoisonError::into_inner).next();
+                let Some((look, masks)) = next else {
+                    break;
+                };
+                *masks = Some(look.masks(&self.fonts));
+            }
+        };
+        thread::scope(|scope| {
+            for _ in 1..threads {
+                // Where there are no threads, this one does all the work.
+                if thread::Builder::new().spawn_scoped(scope, work).is_err() {
+                    break;
+                }
+            }
+            work();
+        });
     }
 
     fn scale(&self, script: &Script) -> Scale {
