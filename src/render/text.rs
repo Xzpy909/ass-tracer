@@ -1,0 +1,219 @@
+//! Choosing fonts and glyphs for the text of an event.
+
+use std::ops::Range;
+
+use super::direction::{Direction, scripts};
+use super::event::{Format, Program, Symbol};
+use crate::font::{FontSet, Options, Placed, Wanted};
+use crate::unicode;
+
+/// The text of an event as glyphs. All measures are in font units, so sizes
+/// can change without doing this again.
+#[derive(Debug, Default)]
+pub(super) struct Shaped {
+    /// One for each symbol of the event.
+    pub(super) letters: Vec<Shape>,
+    /// Those of a letter are next to each other, from left to right.
+    pub(super) glyphs: Vec<Glyph>,
+    pub(super) direction: Direction,
+}
+
+/// The glyphs of a character. If it is a part of another, it has none.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Shape {
+    /// There is no font for drawings, and none at all if none was added.
+    pub(super) font: Option<usize>,
+    pub(super) glyphs: Range<usize>,
+    /// Whether it is drawn apart from the one before.
+    pub(super) starts_run: bool,
+}
+
+/// A glyph of a font.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Glyph {
+    /// Empty space has no glyph.
+    pub(super) id: Option<u16>,
+    pub(super) advance: f64,
+    /// How far it is drawn from where it would normally be, with y upwards.
+    pub(super) x: f64,
+    pub(super) y: f64,
+    /// Its left and right edge, if there is anything to see.
+    pub(super) edges: Option<(f64, f64)>,
+}
+
+/// Whether two formats need the same glyphs.
+fn is_same_font(a: &Format, b: &Format) -> bool {
+    let (a, b) = (&a.look, &b.look);
+    (a.family, a.weight, a.italic) == (b.family, b.weight, b.italic)
+        && (a.spacing == 0.0) == (b.spacing == 0.0)
+}
+
+/// Whether text has the same glyphs after its look has changed.
+pub(super) fn has_same_glyphs(a: &[(Format, usize)], b: &[(Format, usize)]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|((a, a_end), (b, b_end))| a_end == b_end && is_same_font(a, b))
+}
+
+impl Shaped {
+    /// Every format comes with the symbol before which it ends.
+    pub(super) fn new(
+        program: &Program,
+        formats: &[(Format, usize)],
+        fonts: &mut FontSet,
+        kerning: bool,
+    ) -> Self {
+        let symbols = &program.symbols;
+        let mut letters: Vec<Shape> = vec![Shape::default(); symbols.len()];
+        let mut start = 0;
+        for (format, end) in formats {
+            let look = &format.look;
+            let order = fonts.order(Wanted {
+                family: look.family,
+                weight: look.weight,
+                italic: look.italic,
+            });
+            // Letters come again and again.
+            let mut found: Vec<(char, Option<usize>)> = Vec::new();
+            for i in start..*end {
+                letters[i].starts_run = i == start || starts_run(program, i);
+                let Symbol::Char(c) = symbols[i] else {
+                    continue;
+                };
+                // What is invisible does not need another font.
+                let last = if i > start { letters[i - 1].font } else { None };
+                let last = last.filter(|_| !letters[i].starts_run && unicode::is_invisible(c));
+                // Line breaks have the height of a space.
+                let c = if c == '\n' { ' ' } else { c };
+                letters[i].font = last.or_else(|| {
+                    if let Some((_, font)) = found.iter().find(|(known, _)| *known == c) {
+                        return *font;
+                    }
+                    let font = fonts.find(&order, c);
+                    found.push((c, font));
+                    font
+                });
+            }
+            start = *end;
+        }
+        let mut shaped = Self {
+            letters,
+            ..Self::default()
+        };
+        shaped.fill(program, formats, fonts, kerning);
+        shaped
+    }
+
+    /// Finds the glyphs once the fonts are known.
+    fn fill(
+        &mut self,
+        program: &Program,
+        formats: &[(Format, usize)],
+        fonts: &FontSet,
+        kerning: bool,
+    ) {
+        let text: Vec<char> = program
+            .symbols
+            .iter()
+            .map(|symbol| match symbol {
+                Symbol::Char(c) => *c,
+                Symbol::Drawing { .. } => '\u{fffc}',
+            })
+            .collect();
+        let mut spaced = Vec::with_capacity(text.len());
+        for (format, end) in formats {
+            spaced.resize(*end, format.look.spacing != 0.0);
+        }
+        let letters = &mut self.letters;
+        let separate = (0..text.len())
+            .map(|i| letters[i].starts_run || spaced[i - 1])
+            .collect();
+        let direction = Direction::new(&text, separate, program.whole_text);
+        let scripts = scripts(&text);
+        let mut start = 0;
+        for i in 0..text.len() {
+            let next = i + 1;
+            let ends = next == text.len()
+                || letters[next].starts_run
+                || text[i] == '\n'
+                || text[next] == '\n'
+                || letters[next].font != letters[i].font
+                || scripts[next] != scripts[i]
+                || direction.levels[next] != direction.levels[i]
+                || (!direction.whole && spaced[i]);
+            if !ends {
+                continue;
+            }
+            let range = start..next;
+            start = next;
+            let Some(font) = letters[i].font.filter(|_| text[i] != '\n') else {
+                continue;
+            };
+            let right_to_left = direction.is_right_to_left(i);
+            let options = Options {
+                right_to_left,
+                script: scripts[i],
+                ligatures: !spaced[i],
+                kerning,
+            };
+            // Letters connect to what looks different only in whole texts.
+            // Without that, the characters that control this can still be
+            // next to them.
+            let is_joiner = |i: usize| matches!(text[i], '\u{200c}' | '\u{200d}');
+            let mut before = 0..range.start;
+            let mut after = next..text.len();
+            if !direction.whole {
+                let first = range.start;
+                let has_joiner = first > 0 && !letters[first].starts_run && is_joiner(first - 1);
+                before.start = first - usize::from(has_joiner);
+                let has_joiner = next < text.len() && !letters[next].starts_run && is_joiner(next);
+                after.end = next + usize::from(has_joiner);
+            }
+            let (before, after) = (&text[before], &text[after]);
+            let font = fonts.get(font);
+            let placed = font.shape(before, &text[range.clone()], after, options);
+            for group in placed.chunk_by(|a, b| a.cluster == b.cluster) {
+                let Some(letter) = letters[range.clone()].get_mut(group[0].cluster) else {
+                    continue;
+                };
+                let first = self.glyphs.len();
+                let add = |placed: &Placed| {
+                    let id = placed.glyph;
+                    let outline = id.map(|id| font.outline(id));
+                    self.glyphs.push(Glyph {
+                        id,
+                        advance: placed.advance,
+                        x: placed.x,
+                        y: placed.y,
+                        edges: outline
+                            .and_then(|outline| outline.bounds)
+                            .map(|bounds| (bounds.min.x, bounds.max.x)),
+                    });
+                };
+                // Inside of a character, everything goes from left to right.
+                if right_to_left {
+                    group.iter().rev().for_each(add);
+                } else {
+                    group.iter().for_each(add);
+                }
+                letter.glyphs = first..self.glyphs.len();
+            }
+        }
+        self.direction = direction;
+    }
+}
+
+/// Whether a symbol is drawn apart from the one before it, for other reasons
+/// than its format.
+fn starts_run(program: &Program, i: usize) -> bool {
+    let is_drawing = |i: usize| matches!(program.symbols[i], Symbol::Drawing { .. });
+    let new_syllable = |i: usize| {
+        let karaoke = program.karaoke[i];
+        let before = || program.karaoke[..i].iter().rev().find_map(|k| k.kind);
+        karaoke.duration != 0 || (karaoke.kind.is_some() && karaoke.kind != before())
+    };
+    is_drawing(i)
+        || (i > 0 && is_drawing(i - 1))
+        || (!program.karaoke.is_empty() && new_syllable(i))
+}

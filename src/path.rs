@@ -1,11 +1,9 @@
 //! Shapes made of lines and curves, and what can be done with them.
 
-use std::f64::consts::FRAC_PI_2;
-
 use crate::drawing::{DrawCommand, Point};
 
 /// How far a flattened curve may be from the real one, in pixels.
-const TOLERANCE: f64 = 0.05;
+pub(crate) const TOLERANCE: f64 = 0.05;
 
 /// Coordinates beyond this are pulled back, so that sums stay harmless.
 const LIMIT: f64 = 1e7;
@@ -14,7 +12,21 @@ const LIMIT: f64 = 1e7;
 pub(crate) enum Segment {
     Move(Point),
     Line(Point),
+    /// A curve with one control point.
+    Quad(Point, Point),
+    /// A curve with two.
     Curve(Point, Point, Point),
+}
+
+impl Segment {
+    pub(crate) fn map(self, map: impl Fn(Point) -> Point) -> Self {
+        match self {
+            Self::Move(p) => Self::Move(map(p)),
+            Self::Line(p) => Self::Line(map(p)),
+            Self::Quad(a, p) => Self::Quad(map(a), map(p)),
+            Self::Curve(a, b, p) => Self::Curve(map(a), map(b), map(p)),
+        }
+    }
 }
 
 /// A shape. Every contour is closed when it is filled.
@@ -23,14 +35,30 @@ pub(crate) struct Path {
     pub(crate) segments: Vec<Segment>,
 }
 
-/// A contour made of straight lines only.
-pub(crate) type Polygon = Vec<Point>;
-
 /// The smallest rectangle around something.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Bounds {
     pub(crate) min: Point,
     pub(crate) max: Point,
+}
+
+impl Bounds {
+    /// Makes the rectangle around some points.
+    pub(crate) fn around(points: impl IntoIterator<Item = Point>) -> Option<Self> {
+        let mut points = points.into_iter();
+        let first = points.next()?;
+        let mut bounds = Self {
+            min: first,
+            max: first,
+        };
+        for p in points {
+            bounds.min.x = bounds.min.x.min(p.x);
+            bounds.min.y = bounds.min.y.min(p.y);
+            bounds.max.x = bounds.max.x.max(p.x);
+            bounds.max.y = bounds.max.y.max(p.y);
+        }
+        Some(bounds)
+    }
 }
 
 fn mix(a: Point, b: Point, t: f64) -> Point {
@@ -49,20 +77,12 @@ impl Path {
         self.segments.push(Segment::Line(p));
     }
 
+    pub(crate) fn quad_to(&mut self, control: Point, p: Point) {
+        self.segments.push(Segment::Quad(control, p));
+    }
+
     pub(crate) fn curve_to(&mut self, a: Point, b: Point, p: Point) {
         self.segments.push(Segment::Curve(a, b, p));
-    }
-
-    /// Adds a curve with one control point.
-    pub(crate) fn quad_to(&mut self, from: Point, control: Point, p: Point) {
-        self.curve_to(mix(from, control, 2.0 / 3.0), mix(p, control, 2.0 / 3.0), p);
-    }
-
-    pub(crate) fn rect(&mut self, min: Point, max: Point) {
-        self.move_to(min);
-        self.line_to(Point { x: max.x, y: min.y });
-        self.line_to(max);
-        self.line_to(Point { x: min.x, y: max.y });
     }
 
     /// Scales, then moves.
@@ -71,40 +91,24 @@ impl Path {
             x: p.x * scale.x + offset.x,
             y: p.y * scale.y + offset.y,
         };
-        let segments = self.segments.iter().map(|segment| match *segment {
-            Segment::Move(p) => Segment::Move(map(p)),
-            Segment::Line(p) => Segment::Line(map(p)),
-            Segment::Curve(a, b, p) => Segment::Curve(map(a), map(b), map(p)),
-        });
         Self {
-            segments: segments.collect(),
+            segments: self.segments.iter().map(|part| part.map(map)).collect(),
         }
     }
 
     /// The rectangle around all points, control points included.
     pub(crate) fn bounds(&self) -> Option<Bounds> {
-        let points = self.segments.iter().flat_map(|segment| match *segment {
+        Bounds::around(self.segments.iter().flat_map(|segment| match *segment {
             Segment::Move(p) | Segment::Line(p) => [p, p, p],
+            Segment::Quad(a, p) => [a, p, p],
             Segment::Curve(a, b, p) => [a, b, p],
-        });
-        points.fold(None, |bounds, p| {
-            let Bounds { min, max } = bounds.unwrap_or(Bounds { min: p, max: p });
-            Some(Bounds {
-                min: Point {
-                    x: min.x.min(p.x),
-                    y: min.y.min(p.y),
-                },
-                max: Point {
-                    x: max.x.max(p.x),
-                    y: max.y.max(p.y),
-                },
-            })
-        })
+        }))
     }
 
-    /// Replaces the curves with lines. The path has to be in pixels.
-    pub(crate) fn flatten(&self) -> Vec<Polygon> {
-        let safe = |p: Point| {
+    /// Replaces the curves with lines, and adds the contours to others. The
+    /// function has to bring every point to where one unit is one pixel.
+    pub(crate) fn flatten(&self, out: &mut Polygons, map: impl Fn(Point) -> Point) {
+        let map = |p: Point| {
             let fix = |v: f64| {
                 if v.is_nan() {
                     0.0
@@ -112,36 +116,48 @@ impl Path {
                     v.clamp(-LIMIT, LIMIT)
                 }
             };
+            let p = map(p);
             Point {
                 x: fix(p.x),
                 y: fix(p.y),
             }
         };
-        let mut polygons: Vec<Polygon> = Vec::new();
+        let mut pen = Point::default();
         for segment in &self.segments {
             match *segment {
-                Segment::Move(p) => polygons.push(vec![safe(p)]),
+                Segment::Move(p) => {
+                    out.close();
+                    pen = map(p);
+                    out.points.push(pen);
+                }
                 Segment::Line(p) => {
-                    if let Some(polygon) = polygons.last_mut() {
-                        polygon.push(safe(p));
+                    pen = map(p);
+                    out.points.push(pen);
+                }
+                Segment::Quad(b, c) => {
+                    let (a, b, c) = (pen, map(b), map(c));
+                    let steps = steps(bend(a, b, c) / 4.0);
+                    for i in 1..steps {
+                        let t = f64::from(i) / f64::from(steps);
+                        out.points.push(mix(mix(a, b, t), mix(b, c, t), t));
                     }
+                    out.points.push(c);
+                    pen = c;
                 }
                 Segment::Curve(b, c, d) => {
-                    if let Some(polygon) = polygons.last_mut() {
-                        let from = polygon[polygon.len() - 1];
-                        flatten_curve([from, safe(b), safe(c), safe(d)], polygon);
+                    let (a, b, c, d) = (pen, map(b), map(c), map(d));
+                    let steps = steps(bend(a, b, c).max(bend(b, c, d)) * 0.75);
+                    for i in 1..steps {
+                        let t = f64::from(i) / f64::from(steps);
+                        let (ab, bc, cd) = (mix(a, b, t), mix(b, c, t), mix(c, d, t));
+                        out.points.push(mix(mix(ab, bc, t), mix(bc, cd, t), t));
                     }
+                    out.points.push(d);
+                    pen = d;
                 }
             }
         }
-        for polygon in &mut polygons {
-            polygon.dedup();
-            while polygon.len() > 1 && polygon[0] == polygon[polygon.len() - 1] {
-                polygon.pop();
-            }
-        }
-        polygons.retain(|polygon| polygon.len() > 1);
-        polygons
+        out.close();
     }
 
     /// Makes a shape from drawing commands.
@@ -234,23 +250,101 @@ impl DrawingBuilder {
     }
 }
 
-fn flatten_curve([a, b, c, d]: [Point; 4], out: &mut Polygon) {
-    let bend =
-        |p: Point, q: Point, r: Point| f64::hypot(p.x - 2.0 * q.x + r.x, p.y - 2.0 * q.y + r.y);
-    let bend = bend(a, b, c).max(bend(b, c, d));
-    let steps = (0.75 * bend / TOLERANCE).sqrt().ceil().clamp(1.0, 200.0);
-    for i in 1..steps as u32 {
-        let t = f64::from(i) / steps;
-        let (ab, bc, cd) = (mix(a, b, t), mix(b, c, t), mix(c, d, t));
-        out.push(mix(mix(ab, bc, t), mix(bc, cd, t), t));
-    }
-    out.push(d);
+/// How far a curve is from being evenly travelled along a line.
+fn bend(a: Point, b: Point, c: Point) -> f64 {
+    let (x, y) = (a.x - 2.0 * b.x + c.x, a.y - 2.0 * b.y + c.y);
+    (x * x + y * y).sqrt()
 }
 
-/// Covers everything within a distance of the contours, on both sides and with
-/// round corners. Parts can overlap, but they never cancel each other out: the
-/// result is what the nonzero winding rule gives, and it is always positive.
-pub(crate) fn stroke(polygons: &[Polygon], width: Point) -> Vec<Polygon> {
+/// The number of lines that a curve becomes, if a single one would be off by
+/// this distance.
+fn steps(error: f64) -> u32 {
+    (error / TOLERANCE).sqrt().clamp(0.0, 200.0) as u32 + 1
+}
+
+/// Contours made of straight lines only.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Polygons {
+    points: Vec<Point>,
+    /// Where each contour ends.
+    ends: Vec<usize>,
+}
+
+impl Polygons {
+    pub(crate) fn clear(&mut self) {
+        self.points.clear();
+        self.ends.clear();
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// The number of lines in all contours.
+    pub(crate) fn lines(&self) -> usize {
+        self.points.len()
+    }
+
+    /// Adds contours after moving their points.
+    pub(crate) fn extend(&mut self, other: &Self, map: impl Fn(Point) -> Point) {
+        let start = self.points.len();
+        self.points.extend(other.points.iter().copied().map(map));
+        self.ends.extend(other.ends.iter().map(|end| start + end));
+    }
+
+    /// The contours, each with at least two points.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &[Point]> {
+        let starts = std::iter::once(0).chain(self.ends.iter().copied());
+        let ranges = starts.zip(&self.ends);
+        ranges.map(|(start, end)| &self.points[start..*end])
+    }
+
+    pub(crate) fn bounds(&self) -> Option<Bounds> {
+        Bounds::around(self.points.iter().copied())
+    }
+
+    pub(crate) fn rect(&mut self, min: Point, max: Point) {
+        self.points.extend([
+            min,
+            Point { x: max.x, y: min.y },
+            max,
+            Point { x: min.x, y: max.y },
+        ]);
+        self.close();
+    }
+
+    /// Ends the contour whose points were added last. Points that follow an
+    /// equal one are taken out, and so are contours with a single point.
+    fn close(&mut self) {
+        let start = self.ends.last().copied().unwrap_or(0);
+        let mut end = start;
+        for i in start..self.points.len() {
+            let p = self.points[i];
+            if end == start || self.points[end - 1] != p {
+                self.points[end] = p;
+                end += 1;
+            }
+        }
+        while end > start + 1 && self.points[end - 1] == self.points[start] {
+            end -= 1;
+        }
+        if end > start + 1 {
+            self.points.truncate(end);
+            self.ends.push(end);
+        } else {
+            self.points.truncate(start);
+        }
+    }
+}
+
+/// Moves contours to one of their sides.
+///
+/// If `left` is set, that is the side on the left of someone who walks along
+/// the contour on a screen, where y goes downwards. A point ends up inside of
+/// the result as often as it was inside of the contours, and once more for
+/// each line and each corner that it is close to on that side. So nothing
+/// that is close can cancel out, and the result has no holes there.
+pub(crate) fn offset(polygons: &Polygons, width: Point, left: bool, out: &mut Polygons) {
     // Work in a space where the pen is a circle with radius 1.
     let pen = Point {
         x: width.x.clamp(1e-3, LIMIT),
@@ -259,68 +353,93 @@ pub(crate) fn stroke(polygons: &[Polygon], width: Point) -> Vec<Polygon> {
     let largest = pen.x.max(pen.y);
     // Below this angle, a part of a circle looks like a line.
     let step = 2.0 * (1.0 - (TOLERANCE / largest).min(0.5)).acos().max(0.02);
-    let back = |p: Point| Point {
-        x: p.x * pen.x,
-        y: p.y * pen.y,
+    let side = Side {
+        pen,
+        sign: if left { 1.0 } else { -1.0 },
+        step,
+        turn: step.sin_cos(),
+        // Corners this blunt do not have to be round.
+        blunt: 1.0 - (4.0 * TOLERANCE / largest).min(0.5),
     };
-    let mut result = Vec::with_capacity(2 * polygons.len());
-    for polygon in polygons {
-        let points: Vec<Point> = polygon
-            .iter()
-            .map(|p| Point {
-                x: p.x / pen.x,
-                y: p.y / pen.y,
-            })
-            .collect();
-        // The direction and length of the line that starts at each point.
-        let lines: Vec<(f64, f64)> = (0..points.len())
-            .map(|i| {
-                let (a, b) = (points[i], points[(i + 1) % points.len()]);
-                let (x, y) = (b.x - a.x, b.y - a.y);
-                (y.atan2(x), x.hypot(y))
-            })
-            .collect();
-        // One line around each side. A rectangle along every line and a wedge
-        // at every corner would cover the same; these are their edges without
-        // those that two of them share.
-        let mut sides = [Polygon::new(), Polygon::new()];
-        for (i, &corner) in points.iter().enumerate() {
-            let (before, length_before) = lines[(i + points.len() - 1) % points.len()];
-            let (after, length_after) = lines[i];
-            let mut turn = after - before;
-            if turn > std::f64::consts::PI {
-                turn -= std::f64::consts::TAU;
-            } else if turn < -std::f64::consts::PI {
-                turn += std::f64::consts::TAU;
-            }
-            for (side, quarter) in sides.iter_mut().zip([-FRAC_PI_2, FRAC_PI_2]) {
-                let at = |angle: f64| {
-                    let (sin, cos) = (angle + quarter).sin_cos();
-                    back(Point {
-                        x: corner.x + cos,
-                        y: corner.y + sin,
-                    })
-                };
-                side.push(at(before));
-                if turn * quarter < 0.0 {
-                    // The outer side is round.
-                    let count = (turn.abs() / step).ceil() as u32;
-                    for k in 1..count {
-                        side.push(at(before + turn * f64::from(k) / f64::from(count)));
-                    }
-                } else if turn.abs() >= length_before.min(length_after) {
-                    // On the inner side, short lines would end up backwards.
-                    side.push(back(corner));
-                }
-                side.push(at(after));
-            }
+    for polygon in polygons.iter() {
+        let last = polygon[polygon.len() - 1];
+        let mut before = Line::new(polygon[polygon.len() - 2], last, pen);
+        let mut corner = last;
+        for &next in polygon {
+            let after = Line::new(corner, next, pen);
+            side.corner(corner, before, after, &mut out.points);
+            corner = next;
+            before = after;
         }
-        let [right, mut left] = sides;
-        left.reverse();
-        result.push(right);
-        result.push(left);
+        out.ends.push(out.points.len());
     }
-    result
+}
+
+/// How to go along a side.
+struct Side {
+    pen: Point,
+    /// 1 on the left and -1 on the right.
+    sign: f64,
+    /// The angle between two points of a round corner, and its sine and
+    /// cosine.
+    step: f64,
+    turn: (f64, f64),
+    /// The cosine of the largest angle that does not need a round corner.
+    blunt: f64,
+}
+
+impl Side {
+    fn corner(&self, at: Point, before: Line, after: Line, out: &mut Vec<Point>) {
+        // Points at a distance from the corner.
+        let place = |x: f64, y: f64| Point {
+            x: at.x + x * self.pen.x,
+            y: at.y + y * self.pen.y,
+        };
+        let sign = self.sign;
+        let (mut x, mut y) = (before.y * sign, -before.x * sign);
+        let (end_x, end_y) = (after.y * sign, -after.x * sign);
+        // Above zero if the contour turns away from this side.
+        let cross = (before.x * after.y - before.y * after.x) * sign;
+        let dot = (before.x * after.x + before.y * after.y).clamp(-1.0, 1.0);
+        // Where the sides of the two lines meet.
+        let meet = 1.0 / (1.0 + dot);
+        let is_short = |cross: f64| -cross * meet * 2.0 > before.length.min(after.length);
+        if dot > self.blunt && !is_short(cross) || cross < 0.0 && !is_short(cross) {
+            out.push(place((x + end_x) * meet, (y + end_y) * meet));
+        } else if cross < 0.0 {
+            // Between short lines that would end up backwards.
+            out.extend([place(x, y), at, place(end_x, end_y)]);
+        } else {
+            out.push(place(x, y));
+            let (sin, cos) = (self.turn.0 * sign, self.turn.1);
+            let count = (dot.acos() / self.step).ceil() as u32;
+            for _ in 1..count {
+                (x, y) = (x * cos - y * sin, y * cos + x * sin);
+                out.push(place(x, y));
+            }
+            out.push(place(end_x, end_y));
+        }
+    }
+}
+
+/// The direction and length of a line, measured with the pen.
+#[derive(Clone, Copy)]
+struct Line {
+    x: f64,
+    y: f64,
+    length: f64,
+}
+
+impl Line {
+    fn new(from: Point, to: Point, pen: Point) -> Self {
+        let (x, y) = ((to.x - from.x) / pen.x, (to.y - from.y) / pen.y);
+        let length = (x * x + y * y).sqrt();
+        Self {
+            x: x / length,
+            y: y / length,
+            length,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -332,13 +451,19 @@ mod tests {
         Point { x, y }
     }
 
-    fn area(polygon: &Polygon) -> f64 {
+    fn area(polygon: &[Point]) -> f64 {
         let next = polygon.iter().cycle().skip(1);
         polygon
             .iter()
             .zip(next)
             .map(|(a, b)| (a.x * b.y - b.x * a.y) / 2.0)
             .sum()
+    }
+
+    fn flat(path: &Path) -> Polygons {
+        let mut polygons = Polygons::default();
+        path.flatten(&mut polygons, |p| p);
+        polygons
     }
 
     #[test]
@@ -349,12 +474,23 @@ mod tests {
             "m 100 0 b 100 {k} {k} 100 0 100 b -{k} 100 -100 {k} -100 0 \
              b -100 -{k} -{k} -100 0 -100 b {k} -100 100 -{k} 100 0"
         )));
-        let polygons = circle.flatten();
+        let polygons = flat(&circle);
         assert_eq!(polygons.len(), 1);
-        for point in &polygons[0] {
+        let circle = polygons.iter().next().unwrap();
+        for point in circle {
             assert!((point.x.hypot(point.y) - 100.0).abs() < 0.05);
         }
-        assert!((area(&polygons[0]) - 31416.0).abs() < 40.0);
+        assert!((area(circle) - 31416.0).abs() < 40.0);
+        // With one control point each, it is a little less round.
+        let mut path = Path::default();
+        path.move_to(p(0.0, 0.0));
+        path.quad_to(p(10.0, 20.0), p(20.0, 0.0));
+        let points = flat(&path);
+        let points = points.iter().next().unwrap();
+        assert!(points.len() > 5);
+        for p in points {
+            assert!((p.y - p.x * (20.0 - p.x) / 10.0).abs() < 1e-9);
+        }
     }
 
     #[test]
@@ -371,9 +507,9 @@ mod tests {
     #[test]
     fn strokes_cover_what_is_near_the_line() {
         // How often the sides go around a point.
-        fn winding(polygons: &[Polygon], p: Point) -> i32 {
+        fn winding(polygons: &Polygons, p: Point) -> i32 {
             let mut count = 0;
-            for polygon in polygons {
+            for polygon in polygons.iter() {
                 for (i, a) in polygon.iter().enumerate() {
                     let b = polygon[(i + 1) % polygon.len()];
                     if (a.y <= p.y) != (b.y <= p.y) {
@@ -386,7 +522,7 @@ mod tests {
             }
             count
         }
-        fn distance(polygon: &Polygon, p: Point) -> f64 {
+        fn distance(polygon: &[Point], p: Point) -> f64 {
             let next = polygon.iter().cycle().skip(1);
             let each = polygon.iter().zip(next).map(|(a, b)| {
                 let (dx, dy) = (b.x - a.x, b.y - a.y);
@@ -404,13 +540,19 @@ mod tests {
             "m 0 0 b 30 0 30 30 0 30 b 8 20 8 10 0 0",
             "m 9 9 b 11 9 11 12 9 12 b 7 12 7 9 9 9",
         ] {
-            let polygons = Path::from_drawing(&parse_drawing(shape)).flatten();
-            let sides = stroke(&polygons, p(5.0, 5.0));
+            let polygons = flat(&Path::from_drawing(&parse_drawing(shape)));
+            let mut sides = [Polygons::default(), Polygons::default()];
+            offset(&polygons, p(5.0, 5.0), true, &mut sides[0]);
+            offset(&polygons, p(5.0, 5.0), false, &mut sides[1]);
             for x in -20..80 {
                 for y in -20..80 {
                     let point = p(f64::from(x) / 2.0 + 0.123, f64::from(y) / 2.0 + 0.077);
-                    let distance = distance(&polygons[0], point);
-                    let winding = winding(&sides, point);
+                    let distance = distance(polygons.iter().next().unwrap(), point);
+                    let own = winding(&polygons, point);
+                    let [left, right] = [0, 1].map(|i| winding(&sides[i], point) - own);
+                    // Each side adds something, but never takes it away.
+                    assert!(left >= 0 && right <= 0, "{shape}: {point:?}");
+                    let winding = left - right;
                     if distance < 4.9 {
                         assert!(winding > 0, "{shape}: {point:?} is missing");
                     } else if distance > 5.1 {
@@ -426,8 +568,23 @@ mod tests {
         let mut path = Path::default();
         path.move_to(p(f64::NAN, f64::INFINITY));
         path.curve_to(p(1e300, 0.0), p(-1e300, 0.0), p(5.0, 5.0));
-        for polygon in path.flatten() {
+        let polygons = flat(&path);
+        assert!(polygons.len() > 0);
+        for polygon in polygons.iter() {
             assert!(polygon.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
         }
+        // Points on top of each other have no direction.
+        let mut path = Path::default();
+        path.move_to(p(1.0, 1.0));
+        path.line_to(p(1.0, 1.0));
+        path.line_to(p(2.0, 1.0));
+        path.line_to(p(1.0, 1.0));
+        let mut side = Polygons::default();
+        offset(&flat(&path), p(3.0, 1e-9), true, &mut side);
+        assert!(
+            side.iter()
+                .flatten()
+                .all(|p| p.x.is_finite() && p.y.is_finite())
+        );
     }
 }

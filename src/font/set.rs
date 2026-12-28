@@ -1,11 +1,28 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use super::Font;
 
 /// The fonts that can be used, and the rules for choosing between them.
 #[derive(Debug, Default)]
 pub(crate) struct FontSet {
-    fonts: Vec<Font>,
+    fonts: Vec<Arc<Font>>,
     /// The family to use when the wanted one is missing, in lowercase.
     default: String,
+    /// The names that were asked for, in lowercase, and their numbers.
+    families: Vec<String>,
+    numbers: HashMap<String, usize>,
+    /// The order in which to try the fonts, for each kind that was wanted.
+    orders: HashMap<Wanted, Arc<[usize]>>,
+}
+
+/// What a font should be like.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Wanted {
+    /// A number from [`FontSet::family`].
+    pub(crate) family: usize,
+    pub(crate) weight: u16,
+    pub(crate) italic: bool,
 }
 
 impl FontSet {
@@ -13,48 +30,65 @@ impl FontSet {
     pub(crate) fn add(&mut self, data: &[u8]) -> usize {
         let fonts = Font::load(data);
         let count = fonts.len();
-        self.fonts.extend(fonts);
+        self.fonts.extend(fonts.into_iter().map(Arc::new));
+        self.orders.clear();
         count
     }
 
     pub(crate) fn set_default(&mut self, name: &str) {
         self.default = name.to_lowercase();
+        self.orders.clear();
     }
 
-    pub(crate) fn get(&self, index: usize) -> &Font {
+    pub(crate) fn get(&self, index: usize) -> &Arc<Font> {
         &self.fonts[index]
     }
 
-    /// Finds the font for a character. A smaller difference in weight and
-    /// slant is better. Without any font by that name, the default family is
-    /// next, and then all of them compete.
+    /// The number that stands for the name of a font family.
+    pub(crate) fn family(&mut self, name: &str) -> usize {
+        if let Some(number) = self.numbers.get(name) {
+            return *number;
+        }
+        let number = self.families.len();
+        let lowercase = name.strip_prefix('@').unwrap_or(name).to_lowercase();
+        self.families.push(lowercase);
+        self.numbers.insert(name.to_owned(), number);
+        number
+    }
+
+    /// The order in which to try the fonts. A smaller difference in weight
+    /// and slant is better. After those with the right name, the default
+    /// family is next, and then all of them compete.
     ///
-    /// If none has the character, the best one without it is taken.
-    pub(crate) fn find(&self, name: &str, weight: u16, italic: bool, c: char) -> Option<usize> {
-        let name = name.strip_prefix('@').unwrap_or(name).to_lowercase();
-        let family = |font: &Font| font.families.contains(&name);
-        let full_name = |font: &Font| font.full_names.contains(&name);
-        let default = |font: &Font| font.families.contains(&self.default);
-        let any = |_: &Font| true;
-        let best = |allowed: &dyn Fn(&Font) -> bool, needs_glyph: bool| {
-            let candidates = self
-                .fonts
-                .iter()
-                .enumerate()
-                .filter(|(_, font)| allowed(font) && (!needs_glyph || font.glyph(c).is_some()));
-            candidates
-                .min_by_key(|(_, font)| {
-                    font.weight.abs_diff(weight) + 100 * u16::from(font.italic != italic)
-                })
-                .map(|(i, _)| i)
-        };
-        best(&family, true)
-            .or_else(|| best(&full_name, true))
-            .or_else(|| best(&default, true))
-            .or_else(|| best(&any, true))
-            .or_else(|| best(&family, false))
-            .or_else(|| best(&full_name, false))
-            .or_else(|| best(&default, false))
-            .or_else(|| best(&any, false))
+    /// If none has a character, the first one is taken without it.
+    pub(crate) fn order(&mut self, wanted: Wanted) -> Arc<[usize]> {
+        let order = self.orders.entry(wanted).or_insert_with(|| {
+            let name = &self.families[wanted.family];
+            let mut order: Vec<usize> = (0..self.fonts.len()).collect();
+            order.sort_by_cached_key(|i| {
+                let font = &self.fonts[*i];
+                let group = if font.families.contains(name) {
+                    0
+                } else if font.full_names.contains(name) {
+                    1
+                } else if font.families.contains(&self.default) {
+                    2
+                } else {
+                    3
+                };
+                let difference = font.weight.abs_diff(wanted.weight);
+                let slant = 100 * u16::from(font.italic != wanted.italic);
+                (group, difference.saturating_add(slant))
+            });
+            order.into()
+        });
+        Arc::clone(order)
+    }
+
+    /// The first font that has a character, or simply the first one.
+    pub(crate) fn find(&self, order: &[usize], c: char) -> Option<usize> {
+        let mut order = order.iter().copied();
+        let first = order.clone().next();
+        order.find(|i| self.fonts[*i].glyph(c).is_some()).or(first)
     }
 }

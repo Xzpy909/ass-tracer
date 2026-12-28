@@ -3,7 +3,7 @@
 use super::Font;
 use super::reader::{i16_at, slice, u16_at, u32_at};
 use crate::drawing::Point;
-use crate::path::{Path, Segment};
+use crate::path::Path;
 
 /// Glyphs can be made of other glyphs. These limits stop hostile fonts.
 const MAX_DEPTH: u32 = 8;
@@ -111,11 +111,7 @@ impl Font {
             if let Some(part) = self.glyf_part(part, depth + 1, parts) {
                 let map = |p| place.apply(p);
                 path.segments
-                    .extend(part.segments.iter().map(|segment| match *segment {
-                        Segment::Move(p) => Segment::Move(map(p)),
-                        Segment::Line(p) => Segment::Line(map(p)),
-                        Segment::Curve(a, b, p) => Segment::Curve(map(a), map(b), map(p)),
-                    }));
+                    .extend(part.segments.iter().map(|segment| segment.map(map)));
             }
             if flags & 0x0020 == 0 {
                 return Some(path);
@@ -200,26 +196,14 @@ fn add_contour(points: &[(Point, bool)], path: &mut Path) {
         (false, false) => halfway(first.0, last.0),
     };
     path.move_to(start);
-    let mut pen = start;
     let mut control: Option<Point> = None;
     for &(p, on_curve) in points.iter().chain(std::iter::once(&(start, true))) {
-        let to = match (control, on_curve) {
-            (None, true) => {
-                path.line_to(p);
-                pen = p;
-                continue;
-            }
-            (None, false) => {
-                control = Some(p);
-                continue;
-            }
-            (Some(_), true) => p,
-            (Some(c), false) => halfway(c, p),
-        };
-        if let Some(c) = control {
-            path.quad_to(pen, c, to);
+        match (control, on_curve) {
+            (None, true) => path.line_to(p),
+            (None, false) => {}
+            (Some(c), true) => path.quad_to(c, p),
+            (Some(c), false) => path.quad_to(c, halfway(c, p)),
         }
-        pen = to;
         control = (!on_curve).then_some(p);
     }
 }

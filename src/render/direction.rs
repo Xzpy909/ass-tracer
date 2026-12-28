@@ -1,10 +1,9 @@
 //! Text that is written from right to left, and the scripts of characters.
 
-use super::layout::Glyph;
 use crate::unicode::{self, BidiClass};
 
 /// The directions of the text of an event.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct Direction {
     classes: Vec<BidiClass>,
     /// Odd levels are from right to left.
@@ -84,15 +83,4 @@ pub(super) fn scripts(text: &[char]) -> Vec<[u8; 4]> {
     let from_end = scripts.iter_mut().rev();
     from_end.for_each(|script| fill(script, &mut last));
     scripts
-}
-
-/// Puts the glyphs of a line next to each other.
-pub(super) fn put_in_order(glyphs: &mut [Glyph], order: &[usize]) {
-    let mut x = 0.0;
-    for &i in order {
-        glyphs[i].x = x;
-        if !glyphs[i].skip {
-            x += glyphs[i].advance;
-        }
-    }
 }

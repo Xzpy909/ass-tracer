@@ -57,7 +57,9 @@ pub fn parse_drawing(s: &str) -> Vec<DrawCommand> {
 /// Turns one command letter and its numbers into commands.
 fn finish(letter: Option<char>, numbers: &mut Vec<f64>, out: &mut Vec<DrawCommand>) {
     let points: Vec<Point> = numbers
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| Point {
             x: pair[0],
             y: pair[1],
@@ -72,7 +74,9 @@ fn finish(letter: Option<char>, numbers: &mut Vec<f64>, out: &mut Vec<DrawComman
         Some('l') => out.extend(points.into_iter().map(DrawCommand::Line)),
         Some('b') => out.extend(
             points
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|p| DrawCommand::Bezier([p[0], p[1], p[2]])),
         ),
         Some('s') if points.len() >= 3 => out.push(DrawCommand::Spline(points)),

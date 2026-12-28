@@ -1,13 +1,28 @@
 //! Turning polygons into pixels.
+//!
+//! Each line of a polygon says how much of the pixels below it is inside: more
+//! where the line goes to the right, less where it goes to the left. Adding
+//! that up from top to bottom gives the exact share of every pixel. A point is
+//! inside if the lines around it do not cancel out.
+
+use std::cmp::Ordering;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::drawing::Point;
-use crate::path::Polygon;
+use crate::path::{Bounds, Polygons};
 
-/// Horizontal lines that are examined for each row of pixels.
-const SAMPLES: i32 = 16;
+/// Rows of masks are made of whole blocks, which can be worked on at once.
+pub(crate) const BLOCK: usize = 16;
+
+/// Areas with more pixels than this get a list of the rows that lines touch.
+const LARGE: usize = 1 << 15;
+
+/// The depth of shapes on top of each other that small numbers can count.
+const DEEP: usize = 120;
 
 /// A rectangle of whole pixels.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Area {
     pub(crate) x0: i32,
     pub(crate) y0: i32,
@@ -16,6 +31,16 @@ pub(crate) struct Area {
 }
 
 impl Area {
+    /// All pixels that a rectangle touches.
+    pub(crate) fn around(bounds: Bounds) -> Self {
+        Self {
+            x0: bounds.min.x.floor() as i32,
+            y0: bounds.min.y.floor() as i32,
+            x1: bounds.max.x.ceil() as i32,
+            y1: bounds.max.y.ceil() as i32,
+        }
+    }
+
     pub(crate) fn width(&self) -> usize {
         usize::try_from(i64::from(self.x1) - i64::from(self.x0)).unwrap_or(0)
     }
@@ -24,13 +49,44 @@ impl Area {
         usize::try_from(i64::from(self.y1) - i64::from(self.y0)).unwrap_or(0)
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.x0 >= self.x1 || self.y0 >= self.y1
+    }
+
+    /// The number of pixels.
+    pub(crate) fn size(&self) -> usize {
+        self.width().saturating_mul(self.height())
+    }
+
     /// The area with some space added on every side.
-    pub(crate) fn grown(&self, by: i32) -> Self {
+    pub(crate) fn grown(&self, x: i32, y: i32) -> Self {
         Self {
-            x0: self.x0.saturating_sub(by),
-            y0: self.y0.saturating_sub(by),
-            x1: self.x1.saturating_add(by),
-            y1: self.y1.saturating_add(by),
+            x0: self.x0.saturating_sub(x),
+            y0: self.y0.saturating_sub(y),
+            x1: self.x1.saturating_add(x),
+            y1: self.y1.saturating_add(y),
+        }
+    }
+
+    /// The area with one more column and row, for something that does not have
+    /// to start at a whole pixel.
+    pub(crate) fn with_room(&self) -> Self {
+        if self.is_empty() {
+            return *self;
+        }
+        Self {
+            x1: self.x1.saturating_add(1),
+            y1: self.y1.saturating_add(1),
+            ..*self
+        }
+    }
+
+    pub(crate) fn moved(&self, x: i32, y: i32) -> Self {
+        Self {
+            x0: self.x0.saturating_add(x),
+            y0: self.y0.saturating_add(y),
+            x1: self.x1.saturating_add(x),
+            y1: self.y1.saturating_add(y),
         }
     }
 
@@ -42,97 +98,110 @@ impl Area {
             y1: self.y1.min(other.y1),
         }
     }
+
+    /// The smallest area around both. What is empty does not count.
+    pub(crate) fn union(&self, other: &Self) -> Self {
+        if self.is_empty() {
+            *other
+        } else if other.is_empty() {
+            *self
+        } else {
+            Self {
+                x0: self.x0.min(other.x0),
+                y0: self.y0.min(other.y0),
+                x1: self.x1.max(other.x1),
+                y1: self.y1.max(other.y1),
+            }
+        }
+    }
+
+    /// The area with enough columns on the right for whole blocks.
+    fn whole_blocks(&self) -> Self {
+        if self.is_empty() {
+            return Self::default();
+        }
+        let width = self.width().next_multiple_of(BLOCK);
+        Self {
+            x1: (i64::from(self.x0) + width as i64) as i32,
+            ..*self
+        }
+    }
 }
 
 /// How much of each pixel is covered, from 0 to 255.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Mask {
+    /// Its width is a multiple of [`BLOCK`].
     pub(crate) area: Area,
     pub(crate) data: Vec<u8>,
+    number: Number,
+}
+
+/// What others know a mask by. Only those that are asked for it get one.
+#[derive(Debug, Default)]
+struct Number(OnceLock<u64>);
+
+/// A copy is there to be changed.
+impl Clone for Number {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for Number {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl Mask {
-    /// Moves the mask, also by parts of a pixel, and cuts it to the limits.
-    pub(crate) fn moved(&self, by: Point, limits: Area) -> Self {
-        let (x, y) = (by.x.floor(), by.y.floor());
-        // How much of each pixel goes on to the next column and row, in 1/64.
-        let part = |v: f64| (v * 64.0) as u32;
-        let (right, down) = (part(by.x - x), part(by.y - y));
-        let (x, y) = (x as i32, y as i32);
-        let area = Area {
-            x0: self.area.x0.saturating_add(x),
-            y0: self.area.y0.saturating_add(y),
-            x1: self.area.x1.saturating_add(x).saturating_add(1),
-            y1: self.area.y1.saturating_add(y).saturating_add(1),
-        }
-        .intersect(&limits);
-        if area.width() == 0 || area.height() == 0 {
-            return Self::default();
-        }
-        let (width, height) = (self.area.width(), self.area.height());
-        // A row with its part that goes on to the next column, which makes it
-        // one pixel wider.
-        let mix = |y: i32, out: &mut [u32]| {
-            out.fill(0);
-            let y = usize::try_from(y - self.area.y0)
-                .ok()
-                .filter(|y| *y < height);
-            let Some(y) = y else {
-                return;
-            };
-            let row = &self.data[y * width..(y + 1) * width];
-            for (out, v) in out.iter_mut().zip(row) {
-                *out = u32::from(*v) * (64 - right);
-            }
-            for (out, v) in out[1..].iter_mut().zip(row) {
-                *out += u32::from(*v) * right;
-            }
-        };
-        let mut above = vec![0; width + 1];
-        let mut here = vec![0; width + 1];
-        mix(area.y0 - y - 1, &mut above);
-        let start = (area.x0 - x - self.area.x0) as usize;
-        let columns = start..start + area.width();
-        let mut data = Vec::with_capacity(area.width() * area.height());
-        for to_y in area.y0..area.y1 {
-            mix(to_y - y, &mut here);
-            let rows = above[columns.clone()].iter().zip(&here[columns.clone()]);
-            data.extend(rows.map(|(above, here)| {
-                let sum = above * down + here * (64 - down);
-                ((sum + 2048) >> 12) as u8
-            }));
-            std::mem::swap(&mut above, &mut here);
-        }
-        Self { area, data }
+    /// A mask that covers nothing yet. It can be wider than the area.
+    pub(crate) fn new(area: Area) -> Self {
+        let area = area.whole_blocks();
+        Self::with_data(area, vec![0; area.size()])
     }
 
-    /// The mask inside the limits.
-    pub(crate) fn cut(&self, limits: Area) -> Self {
-        let area = self.area.intersect(&limits);
-        if area == self.area || area.width() == 0 || area.height() == 0 {
-            return if area == self.area {
-                self.clone()
-            } else {
-                Self::default()
-            };
-        }
-        let rows = area.y0..area.y1;
+    /// A mask with one number for each pixel of an area, whose width is a
+    /// multiple of [`BLOCK`].
+    pub(crate) fn with_data(area: Area, data: Vec<u8>) -> Self {
         Self {
             area,
-            data: rows
-                .flat_map(|y| self.row(y, area.x0, area.x1).iter().copied())
-                .collect(),
+            data,
+            number: Number::default(),
         }
     }
 
-    /// The coverage of one pixel, which can be outside.
-    pub(crate) fn at(&self, x: i32, y: i32) -> u8 {
-        let Area { x0, y0, x1, y1 } = self.area;
-        if (x0..x1).contains(&x) && (y0..y1).contains(&y) {
-            self.row(y, x, x + 1)[0]
-        } else {
-            0
+    pub(crate) fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    /// No other mask has the same number.
+    pub(crate) fn number(&self) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        *self.number.0.get_or_init(|| NEXT.fetch_add(1, Relaxed))
+    }
+
+    /// The smallest area around everything that is covered.
+    pub(crate) fn ink(&self) -> Area {
+        let width = self.area.width();
+        let (mut ink, mut x0, mut x1) = (Area::default(), width, 0);
+        if width == 0 {
+            return ink;
         }
+        for (y, row) in (self.area.y0..).zip(self.data.chunks_exact(width)) {
+            let Some(first) = row.iter().position(|v| *v > 0) else {
+                continue;
+            };
+            let last = row.iter().rposition(|v| *v > 0).unwrap_or(first);
+            (x0, x1) = (x0.min(first), x1.max(last + 1));
+            if ink.y1 == ink.y0 {
+                ink.y0 = y;
+            }
+            ink.y1 = y + 1;
+        }
+        ink.x0 = self.area.x0 + x0 as i32;
+        ink.x1 = self.area.x0 + x1 as i32;
+        ink
     }
 
     /// The coverage of one row, for a range of columns inside the mask.
@@ -147,185 +216,482 @@ impl Mask {
         let column = |x: i32| start + (x - self.area.x0) as usize;
         &mut self.data[column(x0)..column(x1)]
     }
-}
 
-struct Edge {
-    /// The samples that the edge crosses, counted from the top of the mask.
-    first: i32,
-    end: i32,
-    /// Where it crosses the first one, and how that changes with each sample.
-    x: f64,
-    slope: f64,
-    winding: i32,
-    group: usize,
-}
-
-/// Fills everything that is inside of any group.
-///
-/// Within a group, the winding rule decides: a point is inside if the lines
-/// around it do not cancel out. The result is no larger than `limits`.
-pub(crate) fn fill(groups: &[&[Polygon]], limits: Area) -> Mask {
-    let Some(area) = covered_area(groups, limits) else {
-        return Mask::default();
-    };
-    let width = area.width();
-    let mut mask = Mask {
-        area,
-        data: vec![0; width * area.height()],
-    };
-    let mut edges = edges(groups, area);
-    edges.sort_unstable_by(|a, b| a.first.cmp(&b.first).then(a.x.total_cmp(&b.x)));
-    let mut waiting = edges.into_iter().peekable();
-    // Always in order from left to right.
-    let mut active: Vec<Edge> = Vec::new();
-    let mut merged: Vec<Edge> = Vec::new();
-    // Changes in coverage from one pixel to the next.
-    let mut changes = vec![0.0f32; width + 2];
-    for (row, line) in mask.data.chunks_exact_mut(width).enumerate() {
-        let top = row as i32 * SAMPLES;
-        let mut touched = false;
-        for sample in top..top + SAMPLES {
-            active.retain(|edge| edge.end > sample);
-            sort_nearly_sorted(&mut active);
-            if waiting.peek().is_some_and(|edge| edge.first <= sample) {
-                merged.clear();
-                let mut old = active.drain(..).peekable();
-                while let Some(edge) = waiting.next_if(|edge| edge.first <= sample) {
-                    while let Some(old) = old.next_if(|old| old.x <= edge.x) {
-                        merged.push(old);
-                    }
-                    merged.push(edge);
-                }
-                merged.extend(old);
-                std::mem::swap(&mut active, &mut merged);
-            }
-            let mut windings = [0i32; 2];
-            let mut start = 0.0;
-            for edge in &mut active {
-                let x = edge.x;
-                edge.x += edge.slope;
-                let was_inside = windings != [0, 0];
-                windings[edge.group] += edge.winding;
-                let inside = windings != [0, 0];
-                if inside && !was_inside {
-                    start = x;
-                } else if was_inside && !inside {
-                    add_span(&mut changes, start, x, width);
-                    touched = true;
-                }
-            }
-        }
-        if touched {
-            let mut sum = 0.0;
-            for (pixel, change) in line.iter_mut().zip(&changes) {
-                sum += change;
-                *pixel = (sum * (255.0 / SAMPLES as f32) + 0.5) as u8;
-            }
-            changes.fill(0.0);
-        }
-    }
-    mask
-}
-
-/// Sorts edges that change places with a neighbour at most now and then.
-fn sort_nearly_sorted(edges: &mut [Edge]) {
-    let mut swaps = 0;
-    for end in 1..edges.len() {
-        let mut i = end;
-        while i > 0 && edges[i - 1].x > edges[i].x {
-            edges.swap(i - 1, i);
-            i -= 1;
-            swaps += 1;
-        }
-        if swaps > 8 * edges.len() {
-            edges.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
+    /// Changes each pixel together with the one of another mask that is moved
+    /// by whole pixels. What is outside of this one is left out.
+    pub(crate) fn combine(
+        &mut self,
+        other: &Self,
+        (x, y): (i32, i32),
+        change: impl Fn(u8, u8) -> u8,
+    ) {
+        let place = other.area.moved(x, y);
+        let common = place.intersect(&self.area);
+        if common.is_empty() {
             return;
         }
-    }
-}
-
-/// Records that everything between two points of a line is covered.
-fn add_span(changes: &mut [f32], from: f64, to: f64, width: usize) {
-    let mut edge = |x: f64, sign: f32| {
-        let x = x.clamp(0.0, width as f64);
-        let column = x as usize;
-        let part = (x - column as f64) as f32;
-        changes[column] += sign * (1.0 - part);
-        changes[column + 1] += sign * part;
-    };
-    edge(from, 1.0);
-    edge(to, -1.0);
-}
-
-fn covered_area(groups: &[&[Polygon]], limits: Area) -> Option<Area> {
-    let mut points = groups.iter().copied().flatten().flatten();
-    let first = points.next()?;
-    let (mut x0, mut y0, mut x1, mut y1) = (first.x, first.y, first.x, first.y);
-    for p in points {
-        x0 = x0.min(p.x);
-        y0 = y0.min(p.y);
-        x1 = x1.max(p.x);
-        y1 = y1.max(p.y);
-    }
-    let area = Area {
-        x0: x0.floor() as i32,
-        y0: y0.floor() as i32,
-        x1: x1.ceil() as i32,
-        y1: y1.ceil() as i32,
-    }
-    .intersect(&limits);
-    (area.width() > 0 && area.height() > 0).then_some(area)
-}
-
-fn edges(groups: &[&[Polygon]], area: Area) -> Vec<Edge> {
-    let samples = f64::from(SAMPLES);
-    let last = area.height() as f64 * samples;
-    let mut edges = Vec::new();
-    for (group, polygons) in groups.iter().enumerate() {
-        for polygon in *polygons {
-            for (i, &a) in polygon.iter().enumerate() {
-                let b = polygon[(i + 1) % polygon.len()];
-                let (top, bottom, winding) = if a.y < b.y { (a, b, 1) } else { (b, a, -1) };
-                // Samples lie in the middle of their part of the pixel.
-                let index = |y: f64| {
-                    let sample = (y - f64::from(area.y0)) * samples - 0.5;
-                    sample.ceil().clamp(0.0, last)
-                };
-                let (first, end) = (index(top.y), index(bottom.y));
-                if first >= end {
-                    continue;
+        let whole = common.x0 == place.x0 && common.x1 == place.x1;
+        for row in common.y0..common.y1 {
+            let from = other.row(row - y, common.x0 - x, common.x1 - x);
+            let to = self.row_mut(row, common.x0, common.x1);
+            if whole {
+                // The compiler makes this fast because it knows the length.
+                let blocks = to.as_chunks_mut::<BLOCK>().0.iter_mut();
+                for (to, from) in blocks.zip(from.as_chunks::<BLOCK>().0) {
+                    *to = std::array::from_fn(|i| change(to[i], from[i]));
                 }
-                let slope = (bottom.x - top.x) / (bottom.y - top.y);
-                let y = f64::from(area.y0) + (first + 0.5) / samples;
-                edges.push(Edge {
-                    first: first as i32,
-                    end: end as i32,
-                    x: top.x + (y - top.y) * slope - f64::from(area.x0),
-                    slope: slope / samples,
-                    winding,
-                    group,
-                });
+            } else {
+                for (to, from) in to.iter_mut().zip(from) {
+                    *to = change(*to, *from);
+                }
             }
         }
     }
-    edges
+
+    /// Covers what another mask covers. Pixels that both cover in part end up
+    /// with the sum, as if the parts were next to each other.
+    pub(crate) fn add(&mut self, other: &Self, by: (i32, i32)) {
+        self.combine(other, by, u8::saturating_add);
+    }
+
+    /// Moves the mask to the right and down by less than a pixel, in 1/64.
+    pub(crate) fn shifted(&self, right: u16, down: u16) -> Self {
+        let mut result = Self::new(Area {
+            x1: self.area.x1 + i32::from(right > 0),
+            y1: self.area.y1 + i32::from(down > 0),
+            ..self.area
+        });
+        let (from, to) = (self.area.width(), result.area.width());
+        if from == 0 {
+            return result;
+        }
+        // Rows with their part that goes on to the next column.
+        let mut above = vec![0u16; to];
+        let mut here = vec![0u16; to];
+        let mut rows = self.data.chunks_exact(from);
+        for out in result.data.chunks_exact_mut(to) {
+            match rows.next() {
+                Some(row) => {
+                    for (here, v) in here.iter_mut().zip(row) {
+                        *here = u16::from(*v) * (64 - right);
+                    }
+                    here[from..].fill(0);
+                    if right > 0 {
+                        for (here, v) in here[1..].iter_mut().zip(row) {
+                            *here += u16::from(*v) * right;
+                        }
+                    }
+                }
+                None => here.fill(0),
+            }
+            for ((out, above), here) in out.iter_mut().zip(&above).zip(&here) {
+                let sum =
+                    u32::from(*above) * u32::from(down) + u32::from(*here) * u32::from(64 - down);
+                *out = ((sum + 2048) >> 12) as u8;
+            }
+            std::mem::swap(&mut above, &mut here);
+        }
+        result
+    }
+}
+
+/// A corner of a polygon in 1/256 of a pixel, from the corner of a canvas.
+#[derive(Clone, Copy, Debug, Default)]
+struct Dot {
+    x: i32,
+    y: i32,
+}
+
+/// Memory for filling shapes, which can be used again.
+#[derive(Debug, Default)]
+pub(crate) struct Canvas {
+    small: Cells<i16>,
+    large: Cells<i32>,
+}
+
+impl Canvas {
+    /// Covers everything that is inside of some shapes. Those with the flag
+    /// are taken away from the others. `depth` is how many of their parts may
+    /// lie on top of each other.
+    ///
+    /// Returns which way the lines go around what is inside.
+    pub(crate) fn fill(
+        &mut self,
+        mask: &mut Mask,
+        shapes: &[(&Polygons, bool)],
+        offset: Point,
+        depth: usize,
+    ) -> Turns {
+        if mask.is_empty() {
+            return Turns::default();
+        }
+        if depth > DEEP {
+            self.large.fill(mask, shapes, offset)
+        } else {
+            self.small.fill(mask, shapes, offset)
+        }
+    }
+}
+
+/// The ways in which lines go around what is inside of a shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Turns {
+    /// Like the hands of a clock.
+    pub(crate) clockwise: bool,
+    /// The other way.
+    pub(crate) counterclockwise: bool,
+}
+
+/// A number that counts how much is covered, where 256 is a whole pixel.
+trait Cell: Copy + Default + Ord {
+    /// Less than this can also be an error from rounding.
+    const LEAST: Self;
+    const MOST: Self;
+
+    fn add<const NEGATIVE: bool>(&mut self, by: i32);
+    fn sum(self, other: Self) -> Self;
+    fn coverage(self) -> u8;
+}
+
+impl Cell for i16 {
+    const LEAST: Self = -40;
+    const MOST: Self = 40;
+
+    fn add<const NEGATIVE: bool>(&mut self, by: i32) {
+        let by = by as i16;
+        *self = if NEGATIVE {
+            self.wrapping_sub(by)
+        } else {
+            self.wrapping_add(by)
+        };
+    }
+
+    fn sum(self, other: Self) -> Self {
+        self.wrapping_add(other)
+    }
+
+    fn coverage(self) -> u8 {
+        self.unsigned_abs().min(255) as u8
+    }
+}
+
+impl Cell for i32 {
+    const LEAST: Self = -40;
+    const MOST: Self = 40;
+
+    fn add<const NEGATIVE: bool>(&mut self, by: i32) {
+        *self = if NEGATIVE {
+            self.wrapping_sub(by)
+        } else {
+            self.wrapping_add(by)
+        };
+    }
+
+    fn sum(self, other: Self) -> Self {
+        self.wrapping_add(other)
+    }
+
+    fn coverage(self) -> u8 {
+        self.unsigned_abs().min(255) as u8
+    }
+}
+
+/// Changes in coverage from each pixel to the one below it.
+#[derive(Debug, Default)]
+struct Cells<T> {
+    /// Two rows more than the mask has. Everything is zero between uses.
+    data: Vec<T>,
+    width: usize,
+    height: usize,
+    sums: Vec<T>,
+    dots: Vec<Dot>,
+    /// How many more lines touch each row than the one above. This is empty
+    /// for small areas.
+    touched: Vec<i32>,
+}
+
+impl<T: Cell> Cells<T> {
+    fn fill(&mut self, mask: &mut Mask, shapes: &[(&Polygons, bool)], offset: Point) -> Turns {
+        (self.width, self.height) = (mask.area.width(), mask.area.height());
+        let size = self.width * (self.height + 2);
+        if self.data.len() < size {
+            self.data.resize(size, T::default());
+        }
+        self.touched.clear();
+        if size > LARGE {
+            self.touched.resize(self.height + 3, 0);
+        }
+        let origin = Point {
+            x: offset.x - f64::from(mask.area.x0),
+            y: offset.y - f64::from(mask.area.y0),
+        };
+        let mut dots = std::mem::take(&mut self.dots);
+        for &(polygons, negative) in shapes {
+            for polygon in polygons.iter() {
+                self.polygon(polygon, origin, negative, &mut dots);
+            }
+        }
+        self.dots = dots;
+        self.finish(mask)
+    }
+
+    fn polygon(&mut self, polygon: &[Point], origin: Point, negative: bool, dots: &mut Vec<Dot>) {
+        let (width, height) = (self.width as f64, self.height as f64);
+        let place = |p: &Point| Point {
+            x: p.x + origin.x,
+            y: p.y + origin.y,
+        };
+        let mut inside = true;
+        dots.clear();
+        dots.extend(polygon.iter().map(|p| {
+            let p = place(p);
+            inside &= p.x >= 0.0 && p.x <= width && p.y >= 0.0 && p.y <= height;
+            dot(p)
+        }));
+        if inside {
+            let mut last = dots.last().copied().unwrap_or_default();
+            for &dot in &*dots {
+                self.line(last, dot, negative);
+                last = dot;
+            }
+        } else {
+            let mut last = polygon.last().map(place).unwrap_or_default();
+            for p in polygon.iter().map(place) {
+                self.partial_line(last, p, negative);
+                last = p;
+            }
+        }
+    }
+
+    /// Adds a line that can be partly or completely outside.
+    fn partial_line(&mut self, a: Point, b: Point, negative: bool) {
+        let (width, height) = (self.width as f64, self.height as f64);
+        // What is on the left or on the right changes nothing.
+        if a.x.max(b.x) <= 0.0 || a.x.min(b.x) >= width || a.x == b.x {
+            return;
+        }
+        let at_column = |p: Point, x: f64| {
+            if p.x == x {
+                p
+            } else {
+                let y = a.y + (b.y - a.y) * ((x - a.x) / (b.x - a.x));
+                Point { x, y }
+            }
+        };
+        let (start, end) = (
+            at_column(a, a.x.clamp(0.0, width)),
+            at_column(b, b.x.clamp(0.0, width)),
+        );
+        // What is above counts for all rows, and what is below for none.
+        let in_rows = |p: Point| {
+            dot(Point {
+                x: p.x,
+                y: p.y.clamp(0.0, height),
+            })
+        };
+        let mut pen = in_rows(start);
+        let edges = if a.y < b.y {
+            [0.0, height]
+        } else {
+            [height, 0.0]
+        };
+        for y in edges {
+            if (start.y < y) != (end.y < y) {
+                let part = (y - start.y) / (end.y - start.y);
+                let x = start.x + (end.x - start.x) * part;
+                let next = dot(Point {
+                    x: x.clamp(0.0, width),
+                    y,
+                });
+                self.line(pen, next, negative);
+                pen = next;
+            }
+        }
+        self.line(pen, in_rows(end), negative);
+    }
+
+    /// Adds a line that is inside.
+    fn line(&mut self, a: Dot, b: Dot, negative: bool) {
+        match (a.x.cmp(&b.x), negative) {
+            (Ordering::Less, false) => self.rightwards::<false>(a, b),
+            (Ordering::Less, true) => self.rightwards::<true>(a, b),
+            (Ordering::Greater, false) => self.rightwards::<true>(b, a),
+            (Ordering::Greater, true) => self.rightwards::<false>(b, a),
+            (Ordering::Equal, _) => {}
+        }
+    }
+
+    /// Adds a line that goes to the right, or takes it away.
+    fn rightwards<const NEGATIVE: bool>(&mut self, a: Dot, b: Dot) {
+        let (width, height) = (b.x - a.x, b.y - a.y);
+        if !self.touched.is_empty() {
+            let (top, bottom) = (a.y.min(b.y) >> 8, a.y.max(b.y) >> 8);
+            self.touched[top as usize] += 1;
+            self.touched[bottom as usize + 2] -= 1;
+        }
+        let (first, last) = ((a.x >> 8) as usize, ((b.x - 1) >> 8) as usize);
+        let start = if first == last {
+            width
+        } else {
+            256 - (a.x & 255)
+        };
+        let end = b.x - ((last as i32) << 8);
+        if height == 0 {
+            // What is most common of all can also be the fastest.
+            let row = (a.y >> 8) as usize * self.width;
+            let below = a.y & 255;
+            let (above, cells) = self.data[row..].split_at_mut(self.width);
+            let mut add = |column: usize, width: i32| {
+                let rest = (width * below) >> 8;
+                above[column].add::<NEGATIVE>(width - rest);
+                cells[column].add::<NEGATIVE>(rest);
+            };
+            add(first, start);
+            if first < last {
+                (first + 1..last).for_each(|column| add(column, 256));
+                add(last, end);
+            }
+            return;
+        }
+        // How far it goes to the right for each step down or up, and how far
+        // down for each step to the right, in 1/65536.
+        let (w, h) = (f64::from(width), f64::from(height));
+        let ratio = (w / h.abs() * 65536.0) as i64;
+        if first == last {
+            self.column::<NEGATIVE>(first, a.y, b.y, width, ratio);
+            return;
+        }
+        let slope = (h / w * 65536.0) as i64;
+        let mut exact = (i64::from(a.y) << 16) + slope * i64::from(start);
+        let mut y = (exact >> 16) as i32;
+        self.column::<NEGATIVE>(first, a.y, y, start, ratio);
+        for column in first + 1..last {
+            exact += slope << 8;
+            let next = (exact >> 16) as i32;
+            self.column::<NEGATIVE>(column, y, next, 256, ratio);
+            y = next;
+        }
+        self.column::<NEGATIVE>(last, y, b.y, end, ratio);
+    }
+
+    /// Adds the part of a line that is in one column. It starts and ends at
+    /// some height and is `width` wide.
+    #[inline(always)]
+    fn column<const NEGATIVE: bool>(
+        &mut self,
+        column: usize,
+        start: i32,
+        end: i32,
+        width: i32,
+        ratio: i64,
+    ) {
+        let (top, bottom) = (start.min(end), start.max(end));
+        let (first, last) = ((top >> 8) as usize, (bottom >> 8) as usize);
+        let row = self.width;
+        let cells = &mut self.data[first * row + column..];
+        // Of the row that it is in, only what is below it is covered, and the
+        // rest follows in the next row.
+        if first == last {
+            let rest = (width * ((top & 255) + (bottom & 255))) >> 9;
+            cells[0].add::<NEGATIVE>(width - rest);
+            cells[row].add::<NEGATIVE>(rest);
+            return;
+        }
+        let triangle = |height: i32| ((ratio * i64::from(height * height)) >> 25) as i32;
+        let above = 256 - (top & 255);
+        let (start, end) = (triangle(above), triangle(bottom & 255));
+        cells[0].add::<NEGATIVE>(start);
+        let mut done = start;
+        let mut at = row;
+        if last > first + 1 {
+            // In the middle of each row, it has come this far.
+            let mut place = ratio * i64::from(above + 128);
+            for _ in first + 1..last {
+                let now = (place >> 16) as i32;
+                cells[at].add::<NEGATIVE>(now - done);
+                done = now;
+                place += ratio << 8;
+                at += row;
+            }
+        }
+        cells[at].add::<NEGATIVE>(width - end - done);
+        cells[at + row].add::<NEGATIVE>(end);
+    }
+
+    /// Adds everything up and starts again from zero.
+    fn finish(&mut self, mask: &mut Mask) -> Turns {
+        let width = self.width;
+        let size = width * self.height;
+        self.sums.clear();
+        self.sums.resize(width, T::default());
+        let is_new = !self.touched.is_empty() && mask.data.iter().all(|v| *v == 0);
+        let mut lines = 0;
+        let mut lowest = [T::default(); BLOCK];
+        let mut highest = [T::default(); BLOCK];
+        for (y, cells) in self.data[..size].chunks_exact_mut(width).enumerate() {
+            if is_new {
+                lines += self.touched[y];
+                if lines == 0 && y > 0 {
+                    // It is the same as the one above.
+                    mask.data.copy_within((y - 1) * width..y * width, y * width);
+                    continue;
+                }
+            }
+            let out = &mut mask.data[y * width..(y + 1) * width];
+            let cells = cells.as_chunks_mut::<BLOCK>().0.iter_mut();
+            let sums = self.sums.as_chunks_mut::<BLOCK>().0;
+            let out = out.as_chunks_mut::<BLOCK>().0;
+            for ((cells, sums), out) in cells.zip(sums).zip(out) {
+                *sums = std::array::from_fn(|i| sums[i].sum(cells[i]));
+                *cells = [T::default(); BLOCK];
+                lowest = std::array::from_fn(|i| lowest[i].min(sums[i]));
+                highest = std::array::from_fn(|i| highest[i].max(sums[i]));
+                *out = std::array::from_fn(|i| out[i].max(sums[i].coverage()));
+            }
+        }
+        self.data[size..size + 2 * width].fill(T::default());
+        Turns {
+            clockwise: highest.iter().any(|v| *v > T::MOST),
+            counterclockwise: lowest.iter().any(|v| *v < T::LEAST),
+        }
+    }
+}
+
+/// Rounds to 1/256 of a pixel. Coordinates are never negative here.
+fn dot(p: Point) -> Dot {
+    Dot {
+        x: (p.x * 256.0 + 0.5) as i32,
+        y: (p.y * 256.0 + 0.5) as i32,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::drawing::parse_drawing;
-    use crate::path::{Path, stroke};
+    use crate::path::{Path, offset};
 
     const LIMITS: Area = Area {
         x0: 0,
         y0: 0,
-        x1: 20,
+        x1: 32,
         y1: 20,
     };
 
-    fn shape(s: &str) -> Vec<Polygon> {
-        Path::from_drawing(&parse_drawing(s)).flatten()
+    fn shape(s: &str) -> Polygons {
+        let mut polygons = Polygons::default();
+        Path::from_drawing(&parse_drawing(s)).flatten(&mut polygons, |p| p);
+        polygons
+    }
+
+    fn fill(shapes: &[(&Polygons, bool)], limits: Area) -> Mask {
+        let mut mask = Mask::new(limits);
+        Canvas::default().fill(&mut mask, shapes, Point::default(), 1);
+        // With larger numbers it has to be the same.
+        let mut other = Mask::new(limits);
+        Canvas::default().fill(&mut other, shapes, Point::default(), 1000);
+        assert_eq!(mask, other);
+        mask
     }
 
     fn total(mask: &Mask) -> f64 {
@@ -334,31 +700,96 @@ mod tests {
 
     #[test]
     fn partial_pixels() {
-        let mask = fill(&[&shape("m 1.5 1 l 4 1 4 2.25 1.5 2.25")], LIMITS);
-        assert_eq!((mask.area.x0, mask.area.x1), (1, 4));
-        assert_eq!(mask.row(1, 1, 4), [128, 255, 255]);
-        assert_eq!(mask.row(2, 1, 4), [32, 64, 64]);
+        let mask = fill(&[(&shape("m 1.5 1 l 4 1 4 2.25 1.5 2.25"), false)], LIMITS);
+        assert_eq!(mask.row(1, 0, 5), [0, 128, 255, 255, 0]);
+        assert_eq!(mask.row(2, 0, 5), [0, 32, 64, 64, 0]);
+        assert_eq!(mask.row(3, 0, 5), [0; 5]);
     }
 
     #[test]
     fn areas() {
-        let triangle = fill(&[&shape("m 0 0 l 10 0 0 10")], LIMITS);
+        let triangle = fill(&[(&shape("m 0 0 l 10 0 0 10"), false)], LIMITS);
         assert!((total(&triangle) - 50.0).abs() < 0.3);
         // The inner square turns the other way and makes a hole.
         let ring = shape("m 0 0 l 10 0 10 10 0 10 m 2 2 l 2 8 8 8 8 2");
-        assert_eq!(total(&fill(&[&ring], LIMITS)), 64.0);
+        assert_eq!(total(&fill(&[(&ring, false)], LIMITS)), 64.0);
         // Overlapping parts do not count twice.
         let twice = shape("m 0 0 l 10 0 10 10 0 10 m 5 5 l 15 5 15 15 5 15");
-        assert_eq!(total(&fill(&[&twice], LIMITS)), 175.0);
+        assert_eq!(total(&fill(&[(&twice, false)], LIMITS)), 175.0);
+        // One shape can be taken away from another.
+        let (large, small) = (
+            shape("m 0 0 l 10 0 10 10 0 10"),
+            shape("m 2 2 l 8 2 8 8 2 8"),
+        );
+        let ring = fill(&[(&large, false), (&small, true)], LIMITS);
+        assert_eq!(total(&ring), 64.0);
+    }
+
+    /// Compares with the share of points inside, for shapes whose parts do not
+    /// overlap.
+    #[test]
+    fn every_pixel_is_exact() {
+        for text in [
+            "m 1.3 2.1 l 28.7 4.9 17.2 18.6 3.4 9.9",
+            "m 2 1 l 3.5 19 5 1.5 6.1 18.2 30 17 31 3",
+            "m 5 5 b 30 -4 40 30 12 18 b -9 9 3 6 5 5",
+            "m 1 1 l 30.9 1.2 30.8 1.9 1.2 1.7 m 9 4 l 9.3 19 9.9 4",
+            "m -9 7 l 20 -30 60 11 14 47",
+            "m 8 -5 l 24 -5 12 40 9 30 -40 30",
+        ] {
+            let shape = shape(text);
+            let mask = fill(&[(&shape, false)], LIMITS);
+            let samples = 32;
+            for y in 0..20 {
+                // Where the lines cross each sample row.
+                let mut counts = [0u32; 32];
+                for sample in 0..samples {
+                    let row = f64::from(y) + (f64::from(sample) + 0.5) / f64::from(samples);
+                    let mut crossings = Vec::new();
+                    for polygon in shape.iter() {
+                        for (i, a) in polygon.iter().enumerate() {
+                            let b = polygon[(i + 1) % polygon.len()];
+                            if (a.y <= row) != (b.y <= row) {
+                                crossings.push(a.x + (row - a.y) / (b.y - a.y) * (b.x - a.x));
+                            }
+                        }
+                    }
+                    crossings.sort_by(f64::total_cmp);
+                    for pair in crossings.as_chunks::<2>().0 {
+                        for (x, count) in counts.iter_mut().enumerate() {
+                            for sample in 0..samples {
+                                let x = x as f64 + (f64::from(sample) + 0.5) / f64::from(samples);
+                                *count += u32::from(pair[0] <= x && x < pair[1]);
+                            }
+                        }
+                    }
+                }
+                for (x, count) in counts.iter().enumerate() {
+                    let expected = f64::from(*count) / f64::from(samples * samples) * 255.0;
+                    let value = f64::from(mask.row(y, x as i32, x as i32 + 1)[0]);
+                    assert!(
+                        (value - expected).abs() < 6.0,
+                        "{text}: {value} instead of {expected} at {x}, {y}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
     fn outline_of_a_square() {
         for square in ["m 5 5 l 15 5 15 15 5 15", "m 5 5 l 5 15 15 15 15 5"] {
             let square = shape(square);
-            let border = stroke(&square, Point { x: 2.0, y: 2.0 });
-            let mask = fill(&[&square, &border], LIMITS);
-            // The square, four sides and four quarters of a circle.
+            let mut sides = [Polygons::default(), Polygons::default()];
+            let width = Point { x: 2.0, y: 2.0 };
+            offset(&square, width, true, &mut sides[0]);
+            offset(&square, width, false, &mut sides[1]);
+            let mut mask = fill(&[(&sides[0], false), (&sides[1], true)], LIMITS);
+            // Two sides of each line, and a full circle for the corners.
+            let sides = 4.0 * (10.0 * 4.0) - 4.0 * 4.0;
+            let expected = sides + std::f64::consts::PI * 4.0;
+            assert!((total(&mask) - expected).abs() < 0.5, "{}", total(&mask));
+            Canvas::default().fill(&mut mask, &[(&square, false)], Point::default(), 1);
             let expected = 100.0 + 80.0 + std::f64::consts::PI * 4.0;
             assert!((total(&mask) - expected).abs() < 0.5);
         }
@@ -366,28 +797,43 @@ mod tests {
 
     #[test]
     fn moving() {
-        let mask = fill(&[&shape("m 2 2 l 4 2 4 4 2 4")], LIMITS);
-        let whole = mask.moved(Point { x: 3.0, y: -1.0 }, LIMITS);
-        assert_eq!(whole.row(1, 5, 7), [255, 255]);
-        assert_eq!(total(&whole), 4.0);
-        let part = mask.moved(Point { x: -0.5, y: 0.25 }, LIMITS);
-        assert_eq!(part.row(2, 1, 4), [96, 191, 96]);
-        assert!((total(&part) - 4.0).abs() < 0.05);
-        let gone = mask.moved(Point { x: 1e12, y: 0.0 }, LIMITS);
-        assert_eq!(gone, Mask::default());
-        let cut = mask.moved(Point { x: -3.0, y: 0.0 }, LIMITS);
-        assert_eq!(cut.row(2, 0, 1), [255]);
+        let area = Area {
+            x0: 2,
+            y0: 2,
+            x1: 4,
+            y1: 4,
+        };
+        let mask = fill(&[(&shape("m 2 2 l 4 2 4 4 2 4"), false)], area);
+        assert_eq!(mask.area.x1, 18);
+        assert_eq!(mask.shifted(0, 0), mask);
+        let moved = mask.shifted(32, 16);
+        assert_eq!(moved.row(2, 2, 6), [96, 191, 96, 0]);
+        assert_eq!(moved.row(3, 2, 6), [128, 255, 128, 0]);
+        assert_eq!(moved.row(4, 2, 6), [32, 64, 32, 0]);
+        assert!((total(&moved) - 4.0).abs() < 0.05);
+        // A copy that is only partly inside.
+        let mut other = Mask::new(LIMITS);
+        other.add(&mask, (-3, 17));
+        assert_eq!(total(&other), 1.0);
+        assert_eq!(other.row(19, 0, 2), [255, 0]);
     }
 
     #[test]
     fn outside_of_the_limits() {
         let large =
             shape("m -1000000 -1000000 l 1000000 -1000000 1000000 1000000 -1000000 1000000");
-        assert_eq!(total(&fill(&[&large], LIMITS)), 400.0);
-        assert_eq!(
-            fill(&[&shape("m 30 30 l 40 30 40 40")], LIMITS),
-            Mask::default()
-        );
-        assert_eq!(fill(&[], LIMITS), Mask::default());
+        assert_eq!(total(&fill(&[(&large, false)], LIMITS)), 640.0);
+        let outside = shape("m 40 30 l 50 30 50 40");
+        assert_eq!(total(&fill(&[(&outside, false)], LIMITS)), 0.0);
+        assert_eq!(total(&fill(&[], LIMITS)), 0.0);
+        // Large areas take a shorter way for rows without lines.
+        let area = Area {
+            x0: -7,
+            y0: -9,
+            x1: 600,
+            y1: 200,
+        };
+        let mask = fill(&[(&shape("m 3 5 l 590 5 590 190 3 190"), false)], area);
+        assert_eq!(total(&mask), 587.0 * 185.0);
     }
 }

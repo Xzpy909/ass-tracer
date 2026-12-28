@@ -1,6 +1,6 @@
 //! Drawing through the public interface, with a font made for these tests.
 
-use ass_tracer::{Frame, Renderer, Script};
+use ass_tracer::{Frame, Rect, Renderer, Rgb, Script};
 
 /// Builds a font in which every letter is a block 800 wide and 700 high, 100
 /// away from the left, on a grid of 1000. Lines reach from 800 above the
@@ -236,8 +236,8 @@ fn missing_fonts() {
 /// The bounds of everything that is not empty.
 fn ink(frame: &Frame) -> [u32; 4] {
     let mut all = frame.clone();
-    for pixel in all.pixels.chunks_exact_mut(4) {
-        pixel.fill(if pixel[3] > 100 { 255 } else { 0 });
+    for pixel in all.pixels.as_chunks_mut::<4>().0 {
+        *pixel = [if pixel[3] > 100 { 255 } else { 0 }; 4];
     }
     bounds(&all, WHITE).unwrap()
 }
@@ -425,26 +425,30 @@ fn renderers_can_move_to_other_threads() {
     check::<Renderer>();
 }
 
+const MOVING: [&str; 6] = [
+    r"{\pos(20,20)}a",
+    r"{\pos(20,40)\kf500}ab{\t(4000,8000,\blur3)}cd",
+    r"{\fad(2000,0)\bord2\shad3}e",
+    r"{\move(10,60,150,60,6000,7000)\clip(m 0 0 l 90 0 0 90)}f",
+    r"{\pos(100,50)\t(3000,3500,\1c&HFF&\frz30)}g",
+    "h",
+];
+
+/// A picture from a renderer that knows nothing about earlier moments.
+fn fresh(script: &Script, time: i64) -> Frame {
+    let mut renderer = renderer();
+    renderer.set_threads(1);
+    renderer.render(script, time)
+}
+
 #[test]
 fn unchanged_pictures() {
-    let events = [
-        r"{\pos(20,20)}a",
-        r"{\pos(20,40)\kf500}ab{\t(4000,8000,\blur3)}cd",
-        r"{\fad(2000,0)\bord2\shad3}e",
-        r"{\move(10,60,150,60,6000,7000)\clip(m 0 0 l 90 0 0 90)}f",
-        r"{\pos(100,50)\t(3000,3500,\1c&HFF&\frz30)}g",
-        "h",
-    ];
-    let script = script("1,1,1,2,10,10,10", &events);
+    let script = script("1,1,1,2,10,10,10", &MOVING);
     let mut renderer = renderer();
     renderer.set_threads(4);
     let mut last = None;
     for time in (0..10_500).step_by(125) {
-        // One that knows nothing about earlier moments, except for the places
-        // of events, which are the same here all the time.
-        let mut fresh = self::renderer();
-        fresh.set_threads(1);
-        let fresh = fresh.render(&script, time);
+        let fresh = fresh(&script, time);
         match renderer.render_if_changed(&script, time) {
             Some(frame) => {
                 assert!(frame == fresh, "{time}");
@@ -454,17 +458,105 @@ fn unchanged_pictures() {
         }
     }
     // Nothing is left to change after the end.
-    assert_eq!(renderer.render_if_changed(&script, 20_000), None);
+    assert!(renderer.render_if_changed(&script, 20_000).is_none());
     let empty = renderer.render(&script, 20_000);
     assert!(empty.pixels.iter().all(|v| *v == 0));
     // During the last two seconds, everything stands still.
     assert!(renderer.render_if_changed(&script, 8000).is_some());
-    assert_eq!(renderer.render_if_changed(&script, 9999), None);
+    assert!(renderer.render_if_changed(&script, 9999).is_none());
     // A new font can change everything.
     renderer.add_font(&font("Other"));
-    assert_eq!(renderer.render_if_changed(&script, 9999), None);
+    assert!(renderer.render_if_changed(&script, 9999).is_none());
     renderer.set_video_size(100, 100);
     assert!(renderer.render_if_changed(&script, 9999).is_some());
+}
+
+#[test]
+fn one_picture_for_everything() {
+    let script = script("1,1,1,2,10,10,10", &MOVING);
+    let mut renderer = renderer();
+    assert!(renderer.picture().pixels.is_empty());
+    let whole = Rect {
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 100,
+    };
+    assert_eq!(renderer.update(&script, 0), Some(whole));
+    let mut last = renderer.picture().clone();
+    for time in (0..10_500).step_by(125).chain([3000, 500, 20_000]) {
+        let area = renderer.update(&script, time).unwrap_or_default();
+        let picture = renderer.picture();
+        assert!(*picture == fresh(&script, time), "{time}");
+        // Everything outside of the rectangle is as before.
+        let rows = |frame: &Frame| -> Vec<Vec<u8>> {
+            let row = |row: &[u8]| {
+                let mut row = row.to_vec();
+                row[4 * area.x as usize..][..4 * area.width as usize].fill(0);
+                row
+            };
+            let rows = frame.pixels.chunks(800).enumerate();
+            rows.map(|(y, pixels)| {
+                let is_inside = (area.y..area.y + area.height).contains(&(y as u32));
+                if is_inside {
+                    row(pixels)
+                } else {
+                    pixels.to_vec()
+                }
+            })
+            .collect()
+        };
+        assert!(rows(picture) == rows(&last), "{time}");
+        last = picture.clone();
+    }
+    assert_eq!(renderer.update(&script, 20_000), None);
+    // Others may draw in between.
+    renderer.render(&script, 20_000);
+    assert_eq!(renderer.update(&script, 20_000), None);
+    renderer.render(&script, 500);
+    assert_eq!(renderer.update(&script, 500), Some(whole));
+    assert!(*renderer.picture() == fresh(&script, 500));
+}
+
+#[test]
+fn painting_layers() {
+    let script = script("1,1,1,2,10,10,10", &MOVING);
+    let mut renderer = renderer();
+    for time in (0..10_500).step_by(500) {
+        let mut frame = Frame {
+            width: 200,
+            height: 100,
+            pixels: vec![0; 80_000],
+        };
+        for layer in renderer.layers(&script, time) {
+            let Rect {
+                x,
+                y,
+                width,
+                height,
+            } = layer.area;
+            for (row, column) in (0..height).flat_map(|y| (0..width).map(move |x| (y, x))) {
+                let at = (layer.mask_y + row) * layer.mask.width() + layer.mask_x + column;
+                let divide = |v: u32| (v + 127) / 255;
+                let covered = u32::from(layer.mask.data()[at as usize]);
+                let alpha = divide(covered * u32::from(layer.opacity));
+                let Rgb { r, g, b } = layer.color;
+                let start = ((y + row) * 200 + x + column) as usize * 4;
+                let pixel = &mut frame.pixels[start..start + 4];
+                for (v, color) in pixel.iter_mut().zip([r, g, b, 255]) {
+                    *v = divide(u32::from(color) * alpha + u32::from(*v) * (255 - alpha)) as u8;
+                }
+            }
+        }
+        assert!(frame == fresh(&script, time), "{time}");
+    }
+    // What only moves or fades keeps its mask.
+    let ids = |renderer: &mut Renderer, time: i64| -> Vec<u64> {
+        let layers = renderer.layers(&script, time);
+        layers.iter().map(|layer| layer.mask.id()).collect()
+    };
+    let first = ids(&mut renderer, 1000);
+    assert_eq!(ids(&mut renderer, 1500), first);
 }
 
 #[test]

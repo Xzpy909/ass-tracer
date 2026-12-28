@@ -759,7 +759,12 @@ fn lines(text: &str) -> impl Iterator<Item = &str> {
 /// Converts to text, and says whether that worked without loss.
 fn decode(data: &[u8]) -> (Cow<'_, str>, bool) {
     let utf16 = |data: &[u8], read: fn([u8; 2]) -> u16| {
-        let units: Vec<u16> = data.chunks_exact(2).map(|b| read([b[0], b[1]])).collect();
+        let units: Vec<u16> = data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| read([b[0], b[1]]))
+            .collect();
         match String::from_utf16(&units) {
             Ok(text) => (Cow::Owned(text), data.len().is_multiple_of(2)),
             Err(_) => (Cow::Owned(String::from_utf16_lossy(&units)), false),

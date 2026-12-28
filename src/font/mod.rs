@@ -9,17 +9,40 @@ mod reader;
 mod set;
 mod shape;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use crate::path::Path;
+use crate::drawing::Point;
+use crate::path::{Bounds, Path};
 use cff::Cff;
 use reader::{i16_at, slice, u16_at, u32_at};
-pub(crate) use set::FontSet;
+pub(crate) use set::{FontSet, Wanted};
 pub(crate) use shape::{Options, Placed};
 
 /// Limits for broken or hostile fonts.
 const MAX_NAMES: u16 = 4096;
 const MAX_NAME_LENGTH: usize = 1024;
+
+/// The height in pixels at which the original renderer loads fonts. It rounds
+/// the widths of letters to whole pixels at that size.
+const LOADED_HEIGHT: f64 = 256.0;
+
+/// The slope that stands in for a missing italic font.
+pub(crate) const SLANT: f64 = 0.2125;
+
+/// How many outlines are kept together.
+const CHUNK: usize = 64;
+
+/// The shape of a glyph in font units, with y upwards.
+#[derive(Debug, Default)]
+pub(crate) struct Outline {
+    pub(crate) path: Path,
+    pub(crate) bounds: Option<Bounds>,
+    /// The same if it is slanted by [`SLANT`].
+    pub(crate) slanted: Option<Bounds>,
+}
+
+/// Outlines that were read before, by glyph.
+type Chunk = [OnceLock<Arc<Outline>>; CHUNK];
 
 /// One typeface of a font file. Measures are in font units, with y upwards.
 #[derive(Debug)]
@@ -43,6 +66,7 @@ pub(crate) struct Font {
     long_offsets: bool,
     cmap: Option<(usize, bool)>,
     cff: Option<Cff>,
+    outlines: Vec<OnceLock<Box<Chunk>>>,
 }
 
 impl Font {
@@ -90,11 +114,14 @@ impl Font {
             long_offsets: false,
             cmap: None,
             cff: None,
+            outlines: Vec::new(),
         };
         font.read_measures()?;
         font.read_names();
         font.cmap = font.find_cmap();
         font.cff = font.table(b"CFF ").and_then(Cff::parse);
+        let chunks = usize::from(font.glyph_count).div_ceil(CHUNK);
+        font.outlines.resize_with(chunks, OnceLock::new);
         Some(font)
     }
 
@@ -191,7 +218,9 @@ impl Font {
                     .filter(|s| s.is_ascii())
             } else {
                 let units = bytes
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|b| u16::from_be_bytes([b[0], b[1]]));
                 char::decode_utf16(units).collect::<Result<_, _>>().ok()
             };
@@ -252,11 +281,36 @@ impl Font {
         let advance = self
             .table(b"hmtx")
             .and_then(|table| u16_at(table, 4 * index));
-        f64::from(advance.unwrap_or(0))
+        let pixels = LOADED_HEIGHT / (self.ascent + self.descent);
+        (f64::from(advance.unwrap_or(0)) * pixels).round() / pixels
     }
 
-    /// The shape of a glyph.
-    pub(crate) fn outline(&self, glyph: u16) -> Path {
+    /// The shape of a glyph, which is only read once.
+    pub(crate) fn outline(&self, glyph: u16) -> Arc<Outline> {
+        let index = usize::from(glyph);
+        let Some(chunk) = self.outlines.get(index / CHUNK) else {
+            return Arc::default();
+        };
+        let chunk = chunk.get_or_init(|| Box::new([const { OnceLock::new() }; CHUNK]));
+        let outline = chunk[index % CHUNK].get_or_init(|| {
+            let path = self.path(glyph);
+            let slant = |p: Point| Point {
+                x: p.x + p.y * SLANT,
+                y: p.y,
+            };
+            let slanted = Path {
+                segments: path.segments.iter().map(|s| s.map(slant)).collect(),
+            };
+            Arc::new(Outline {
+                bounds: path.bounds(),
+                slanted: slanted.bounds(),
+                path,
+            })
+        });
+        Arc::clone(outline)
+    }
+
+    fn path(&self, glyph: u16) -> Path {
         if glyph >= self.glyph_count {
             return Path::default();
         }

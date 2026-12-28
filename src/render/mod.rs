@@ -1,21 +1,32 @@
 //! Drawing the events of a moment.
 
 mod direction;
-mod draw;
-mod format;
+mod event;
+mod glyphs;
+mod kept;
+mod layer;
 mod layout;
+mod paint;
 mod project;
+mod runs;
+mod text;
 
-use std::collections::{HashMap, HashSet};
 use std::num::NonZero;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 
 use crate::font::FontSet;
 use crate::raster::Area;
-use crate::script::{Event, Script};
-use draw::{Kept, Layer, Look, Masks};
-use layout::Layout;
+use crate::script::{Script, ScriptInfo, Style};
+use event::Drawings;
+use glyphs::Tools;
+use kept::{Job, Kept, Shared};
+pub use layer::{Layer, Mask};
+use paint::Changes;
+use runs::Store;
+
+/// Sizes have to fit into the coordinates used for drawing.
+const MAX_SIDE: u32 = 1 << 15;
 
 /// A picture to lay over the video.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -27,6 +38,41 @@ pub struct Frame {
     /// Red, green, blue and alpha of each pixel, row by row from the top. The
     /// colours are premultiplied with alpha, and alpha 255 is opaque.
     pub pixels: Vec<u8>,
+}
+
+/// A part of a picture, in pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    /// The distance from the left edge of the picture.
+    pub x: u32,
+    /// The distance from the top.
+    pub y: u32,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+}
+
+impl From<Area> for Rect {
+    fn from(area: Area) -> Self {
+        Self {
+            x: area.x0 as u32,
+            y: area.y0 as u32,
+            width: area.width() as u32,
+            height: area.height() as u32,
+        }
+    }
+}
+
+impl Frame {
+    /// A picture that is transparent everywhere.
+    fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            pixels: vec![0; width as usize * height as usize * 4],
+        }
+    }
 }
 
 /// Draws subtitles.
@@ -47,14 +93,25 @@ pub struct Renderer {
     height: u32,
     video_size: Option<(u32, u32)>,
     fonts: FontSet,
-    /// Where events were put that had to avoid others. They stay there as
-    /// long as they are visible.
-    places: HashMap<i32, Area>,
     threads: usize,
-    /// What was drawn for each event that is visible.
-    kept: HashMap<i32, Kept>,
-    /// What the last picture was made of, if there was one.
-    layers: Option<Vec<Layer>>,
+    /// The script that is drawn, as far as all events depend on it.
+    known: Option<Known>,
+    /// The events that are visible, from back to front.
+    kept: Vec<Kept>,
+    drawings: Drawings,
+    store: Store,
+    tools: Vec<Tools>,
+    /// What is different since the picture below was painted.
+    changes: Changes,
+    /// Whether anything is different since the last picture was returned.
+    has_changed: bool,
+    picture: Frame,
+}
+
+#[derive(Debug)]
+struct Known {
+    info: ScriptInfo,
+    styles: Vec<Style>,
 }
 
 /// How script coordinates relate to pixels.
@@ -70,23 +127,67 @@ struct Scale {
     blur_y: f64,
     /// By how much wider everything has to be than its height suggests.
     aspect: f64,
+    /// The size of the area that positions refer to.
+    play_x: f64,
+    play_y: f64,
+    /// Where that area starts.
+    left: f64,
+    top: f64,
+}
+
+/// Everything is in pixels here, but before the correction for pixels that are
+/// not square.
+impl Scale {
+    fn across(&self, x: f64) -> f64 {
+        (x * self.x + self.left) / self.aspect
+    }
+
+    fn down(&self, y: f64) -> f64 {
+        y * self.y + self.top
+    }
+
+    /// A distance from an edge of the screen.
+    fn left_edge(&self, x: f64) -> f64 {
+        self.across(x)
+    }
+
+    fn right_edge(&self, x: f64) -> f64 {
+        self.across(self.play_x - x)
+    }
+
+    fn top_edge(&self, y: f64) -> f64 {
+        self.down(y)
+    }
+
+    fn bottom_edge(&self, y: f64) -> f64 {
+        self.down(self.play_y - y)
+    }
+
+    /// A height between the edges.
+    fn middle(&self, y: f64) -> f64 {
+        self.down(y)
+    }
 }
 
 impl Renderer {
     /// Creates a renderer for frames of this size, which is the size at which
     /// the video is shown.
     pub fn new(width: u32, height: u32) -> Self {
-        // Sizes have to fit into the coordinates used for drawing.
-        let limit = 1 << 15;
+        let (width, height) = (width.clamp(1, MAX_SIDE), height.clamp(1, MAX_SIDE));
         Self {
-            width: width.clamp(1, limit),
-            height: height.clamp(1, limit),
+            width,
+            height,
             video_size: None,
             fonts: FontSet::default(),
-            places: HashMap::new(),
             threads: thread::available_parallelism().map_or(1, NonZero::get),
-            kept: HashMap::new(),
-            layers: None,
+            known: None,
+            kept: Vec::new(),
+            drawings: Drawings::default(),
+            store: Store::default(),
+            tools: Vec::new(),
+            changes: Changes::new(width, height),
+            has_changed: true,
+            picture: Frame::default(),
         }
     }
 
@@ -95,6 +196,7 @@ impl Renderer {
     /// scaled.
     pub fn set_video_size(&mut self, width: u32, height: u32) {
         self.video_size = Some((width, height)).filter(|(w, h)| *w > 0 && *h > 0);
+        self.known = None;
     }
 
     /// Sets how many threads may draw at the same time. They only run during
@@ -107,6 +209,7 @@ impl Renderer {
     /// Adds a TrueType or OpenType font, or a collection of them. Returns how
     /// many typefaces could be read.
     pub fn add_font(&mut self, data: &[u8]) -> usize {
+        self.known = None;
         self.fonts.add(data)
     }
 
@@ -122,6 +225,7 @@ impl Renderer {
     /// Chooses the font family that replaces those that are missing. Without
     /// it, the best match in weight and slant among all fonts is taken.
     pub fn set_default_font(&mut self, name: &str) {
+        self.known = None;
         self.fonts.set_default(name);
     }
 
@@ -130,110 +234,181 @@ impl Renderer {
     /// What does not change from one call to the next is not made again, so it
     /// is faster to keep the renderer than to create a new one.
     pub fn render(&mut self, script: &Script, time: i64) -> Frame {
-        let layers = self.layers(script, time);
-        let frame = self.paint(&layers);
-        self.layers = Some(layers);
-        frame
+        self.prepare(script, time);
+        self.paint_frame()
     }
 
     /// Like [`Renderer::render`], but returns `None` if the picture is the
     /// same as the last one that either of the two has returned.
     pub fn render_if_changed(&mut self, script: &Script, time: i64) -> Option<Frame> {
-        let layers = self.layers(script, time);
-        if self.layers.as_ref() == Some(&layers) {
-            return None;
-        }
-        let frame = self.paint(&layers);
-        self.layers = Some(layers);
-        Some(frame)
+        self.prepare(script, time);
+        self.has_changed.then(|| self.paint_frame())
     }
 
-    fn paint(&self, layers: &[Layer]) -> Frame {
-        let mut frame = Frame {
-            width: self.width,
-            height: self.height,
-            pixels: vec![0; self.width as usize * self.height as usize * 4],
-        };
-        for layer in layers {
-            layer.paint(&mut frame);
+    /// Brings [`Renderer::picture`] to a time in milliseconds. Returns the
+    /// rectangle around everything that is different now, or `None` if it is
+    /// still the same.
+    ///
+    /// This is the fastest way to draw one picture after another, because only
+    /// what has changed is painted again.
+    pub fn update(&mut self, script: &Script, time: i64) -> Option<Rect> {
+        self.prepare(script, time);
+        if self.picture.pixels.is_empty() {
+            self.picture = Frame::new(self.width, self.height);
+            self.changes.clear();
+            self.changes.add(self.screen());
         }
+        let area = self.changes.bounds();
+        if area.is_empty() {
+            return None;
+        }
+        let layers = self.kept.iter().flat_map(|kept| &kept.layers);
+        self.changes.paint(layers, &mut self.picture, false);
+        Some(area.into())
+    }
+
+    /// The picture that [`Renderer::update`] paints. It is empty before the
+    /// first call, and after calls of other methods that draw.
+    pub fn picture(&self) -> &Frame {
+        &self.picture
+    }
+
+    /// Finds out what there is to paint at a time in milliseconds, from back
+    /// to front, for those who paint it themselves. A graphics card does that
+    /// best: most masks stay the same from one call to the next, even if
+    /// something moves or changes its colour.
+    pub fn layers(&mut self, script: &Script, time: i64) -> Vec<Layer> {
+        self.prepare(script, time);
+        self.leave_picture();
+        let layers = self.kept.iter().flat_map(|kept| &kept.layers);
+        let visible = layers.filter(|layer| layer.is_visible());
+        visible.map(Layer::new).collect()
+    }
+
+    /// Paints everything into a new picture.
+    fn paint_frame(&mut self) -> Frame {
+        self.has_changed = false;
+        self.leave_picture();
+        let mut frame = Frame::new(self.width, self.height);
+        for layer in self.kept.iter().flat_map(|kept| &kept.layers) {
+            self.changes.add(layer.area);
+        }
+        let layers = self.kept.iter().flat_map(|kept| &kept.layers);
+        self.changes.paint(layers, &mut frame, true);
         frame
     }
 
-    fn layers(&mut self, script: &Script, time: i64) -> Vec<Layer> {
-        let mut events: Vec<&Event> = script
-            .events
-            .iter()
-            .filter(|event| !event.comment && event.start <= time && time < event.end)
-            .collect();
-        events.sort_by_key(|event| (event.layer, event.read_order));
-        let visible: HashSet<i32> = events.iter().map(|event| event.read_order).collect();
-        self.places.retain(|id, _| visible.contains(id));
-        self.kept.retain(|id, _| visible.contains(id));
-
-        let scale = self.scale(script);
-        let mut layouts: Vec<(&Event, Layout)> = events
-            .into_iter()
-            .filter_map(|event| {
-                let layout = Layout::new(script, event, time, &self.fonts, scale)?;
-                Some((event, layout))
-            })
-            .collect();
-        for layer in layouts.chunk_by_mut(|a, b| a.0.layer == b.0.layer) {
-            self.avoid_collisions(layer);
+    /// Drops the picture that is kept if it is not the right one any more.
+    fn leave_picture(&mut self) {
+        if !self.changes.is_empty() {
+            self.changes.clear();
+            self.picture = Frame::default();
         }
+    }
 
-        let screen = Area {
+    fn screen(&self) -> Area {
+        Area {
             x0: 0,
             y0: 0,
             x1: self.width as i32,
             y1: self.height as i32,
-        };
-        let mut layers = Vec::new();
-        let mut kept: Vec<Kept> = layouts
-            .iter()
-            .map(|(event, layout)| {
-                let mut kept = self.kept.remove(&event.read_order).unwrap_or_default();
-                layout.update(screen, &mut kept);
-                kept
-            })
-            .collect();
-        self.make(kept.iter_mut().flat_map(Kept::missing).collect());
-        for ((event, layout), mut kept) in layouts.iter().zip(kept) {
-            layout.draw(screen, &mut kept, &mut layers);
-            self.kept.insert(event.read_order, kept);
         }
-        layers
     }
 
-    /// Makes masks, several at the same time if possible.
-    fn make(&self, jobs: Vec<(&Look, &mut Option<Masks>)>) {
-        let threads = self.threads.min(jobs.len());
-        let jobs = Mutex::new(jobs.into_iter());
-        let work = || {
-            loop {
-                let next = jobs.lock().unwrap_or_else(PoisonError::into_inner).next();
-                let Some((look, masks)) = next else {
-                    break;
-                };
-                *masks = Some(look.masks(&self.fonts));
-            }
+    /// Finds out what is visible, and makes all masks that are missing.
+    fn prepare(&mut self, script: &Script, time: i64) {
+        self.choose_events(script, time);
+        let screen = self.screen();
+        let scale = self.scale(script);
+        let mut shared = Shared {
+            script,
+            fonts: &mut self.fonts,
+            store: &mut self.store,
+            scales: [scale; 2],
+            screen,
         };
-        thread::scope(|scope| {
-            for _ in 1..threads {
-                // Where there are no threads, this one does all the work.
-                if thread::Builder::new().spawn_scoped(scope, work).is_err() {
-                    break;
-                }
+        for kept in &mut self.kept {
+            kept.update(&mut shared, time);
+        }
+        for layer in self
+            .kept
+            .chunk_by_mut(|a, b| a.event.layer == b.event.layer)
+        {
+            avoid_collisions(layer);
+        }
+        let mut jobs = Vec::new();
+        for kept in &mut self.kept {
+            kept.prepare(&mut shared, &mut jobs);
+        }
+        make(&jobs, self.threads, &mut self.tools);
+        for kept in &mut self.kept {
+            if kept.draw(&shared, time, &mut self.tools[0]) {
+                self.changes.compare(&kept.old_layers, &kept.layers);
             }
-            work();
-        });
+        }
+        self.has_changed |= !self.changes.is_empty();
+        self.store.next(16 * screen.size().max(1 << 20));
+    }
+
+    /// Keeps what is known about events that are still visible, and starts
+    /// with those that are new.
+    fn choose_events(&mut self, script: &Script, time: i64) {
+        let is_known = self
+            .known
+            .as_ref()
+            .is_some_and(|known| known.info == script.info && known.styles == script.styles);
+        if !is_known {
+            self.known = Some(Known {
+                info: script.info.clone(),
+                styles: script.styles.clone(),
+            });
+        }
+        let events = script.events.iter().enumerate();
+        let mut visible: Vec<usize> = events
+            .filter(|(_, event)| !event.comment && event.start <= time && time < event.end)
+            .map(|(i, _)| i)
+            .collect();
+        visible.sort_by_key(|i| (script.events[*i].layer, script.events[*i].read_order));
+        let old = std::mem::take(&mut self.kept);
+        let mut old: Vec<Option<Kept>> = old.into_iter().map(Some).collect();
+        let scale = self.scale(script);
+        for index in visible {
+            let event = &script.events[index];
+            let known = old.iter_mut().find(|kept| {
+                kept.as_ref()
+                    .is_some_and(|kept| kept.index == index && kept.event == *event)
+            });
+            let known = known.and_then(Option::take);
+            let kept = match known {
+                Some(kept) if is_known => kept,
+                known => {
+                    let mut shared = Shared {
+                        script,
+                        fonts: &mut self.fonts,
+                        store: &mut self.store,
+                        scales: [scale; 2],
+                        screen: Area::default(),
+                    };
+                    let mut kept = Kept::new(index, event, &mut shared, &mut self.drawings);
+                    if let Some(known) = known {
+                        kept.home = known.home;
+                        kept.layers = known.layers;
+                    }
+                    kept
+                }
+            };
+            self.kept.push(kept);
+        }
+        for kept in old.into_iter().flatten() {
+            self.changes.compare(&kept.layers, &[]);
+        }
     }
 
     fn scale(&self, script: &Script) -> Scale {
         let (width, height) = (f64::from(self.width), f64::from(self.height));
-        let (x, y) = script.info.play_res();
-        let (x, y) = (width / f64::from(x), height / f64::from(y));
+        let (play_x, play_y) = script.info.play_res();
+        let (play_x, play_y) = (f64::from(play_x), f64::from(play_y));
+        let (x, y) = (width / play_x, height / play_y);
         let video = script.info.layout_res.or(self.video_size);
         let (video_x, video_y) = video.map_or((x, y), |(w, h)| {
             (width / f64::from(w), height / f64::from(h))
@@ -251,70 +426,84 @@ impl Renderer {
             } else {
                 1.0
             },
+            play_x,
+            play_y,
+            left: 0.0,
+            top: 0.0,
         }
     }
+}
 
-    /// Moves events of one layer up or down until none covers another.
-    fn avoid_collisions(&mut self, events: &mut [(&Event, Layout)]) {
-        let overlap = |a: &Area, b: &Area| {
-            let both = a.intersect(b);
-            both.width() > 0 && both.height() > 0
+/// Makes masks, several at the same time if possible.
+fn make(jobs: &[Job], threads: usize, tools: &mut Vec<Tools>) {
+    let threads = threads.min(jobs.len()).max(1);
+    if tools.len() < threads {
+        tools.resize_with(threads, Tools::default);
+    }
+    let jobs = Mutex::new(jobs.iter());
+    let work = |tools: &mut Tools| {
+        loop {
+            let next = jobs.lock().unwrap_or_else(PoisonError::into_inner).next();
+            let Some(job) = next else {
+                break;
+            };
+            job.layers.get_or_init(|| job.run.make(job.view, tools));
+        }
+    };
+    let (first, others) = tools.split_at_mut(1);
+    thread::scope(|scope| {
+        for tools in &mut others[..threads - 1] {
+            // Where there are no threads, this one does all the work.
+            let builder = thread::Builder::new();
+            if builder.spawn_scoped(scope, || work(tools)).is_err() {
+                break;
+            }
+        }
+        work(&mut first[0]);
+    });
+}
+
+/// Moves events of one layer up or down until none covers another.
+fn avoid_collisions(events: &mut [Kept]) {
+    let overlap = |a: &Area, b: &Area| !a.intersect(b).is_empty();
+    let mut used: Vec<Area> = Vec::new();
+    // An event that already has a place keeps it if it still fits.
+    for kept in &mut *events {
+        let (Some(area), Some(home)) = (kept.movable_area(), kept.home) else {
+            continue;
         };
-        let mut used: Vec<Area> = Vec::new();
-        events.for_each_movable(|id, layout| {
-            // An event that already has a place keeps it if it still fits.
-            let Some(place) = self.places.get(&id) else {
-                return;
-            };
-            if place.height() == layout.area.height()
-                && !used.iter().any(|other| overlap(other, place))
-            {
-                layout.shift(place.y0 - layout.area.y0);
-                used.push(*place);
-            } else {
-                self.places.remove(&id);
-            }
-        });
-        events.for_each_movable(|id, layout| {
-            if self.places.contains_key(&id) {
-                return;
-            }
-            used.sort_by_key(|area| area.y0);
-            let mut place = layout.area;
-            let height = place.y1 - place.y0;
-            let mut avoid = |other: &Area| {
-                if overlap(other, &place) {
-                    place.y0 = if layout.moves_up {
-                        other.y0 - height
-                    } else {
-                        other.y1
-                    };
-                    place.y1 = place.y0 + height;
-                }
-            };
-            if layout.moves_up {
-                used.iter().rev().for_each(&mut avoid);
-            } else {
-                used.iter().for_each(&mut avoid);
-            }
-            layout.shift(place.y0 - layout.area.y0);
-            used.push(place);
-            self.places.insert(id, place);
-        });
-    }
-}
-
-/// Goes through the events that may be moved.
-trait Movable {
-    fn for_each_movable(&mut self, action: impl FnMut(i32, &mut Layout));
-}
-
-impl Movable for [(&Event, Layout)] {
-    fn for_each_movable(&mut self, mut action: impl FnMut(i32, &mut Layout)) {
-        for (event, layout) in self {
-            if layout.content.movable && layout.area.width() > 0 && layout.area.height() > 0 {
-                action(event.read_order, layout);
-            }
+        if home.height() == area.height() && !used.iter().any(|other| overlap(other, &home)) {
+            kept.shift(home.y0 - area.y0);
+            used.push(home);
+        } else {
+            kept.home = None;
         }
+    }
+    for kept in events {
+        let (Some(area), None) = (kept.movable_area(), kept.home) else {
+            continue;
+        };
+        used.sort_by_key(|area| area.y0);
+        let mut place = area;
+        let height = place.y1 - place.y0;
+        let moves_up = kept.moves_up();
+        let mut avoid = |other: &Area| {
+            if overlap(other, &place) {
+                place.y0 = if moves_up {
+                    other.y0 - height
+                } else {
+                    other.y1
+                };
+                place.y1 = place.y0 + height;
+            }
+        };
+        if moves_up {
+            used.iter().rev().for_each(&mut avoid);
+        } else {
+            used.iter().for_each(&mut avoid);
+        }
+        kept.shift(place.y0 - area.y0);
+        used.push(place);
+        kept.home = Some(place);
     }
 }

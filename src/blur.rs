@@ -1,13 +1,20 @@
 //! Making masks soft.
+//!
+//! Strong blur leaves nothing of the finer details. So it works on a smaller
+//! copy, where few neighbours have to be looked at. Making the copy and making
+//! it large again blur a little by themselves, which counts as well.
 
-use crate::raster::{Area, Mask};
-
-/// Up to this size every neighbour is weighted on its own. Above it, moving
-/// averages give nearly the same result much faster.
-const SMALL: f32 = 3.0;
+use crate::raster::{Area, BLOCK, Mask};
 
 /// More passes than this take long and make no visible difference.
 const MAX_PASSES: u32 = 127;
+
+/// The least blur that has to be left for a smaller copy. With less than that,
+/// its grid would show.
+const LEAST: f64 = 1.0;
+
+/// How far a filter can look to both sides.
+const PAD: usize = 16;
 
 /// How far a blur with this standard deviation reaches.
 pub(crate) fn reach(sigma: f64) -> i32 {
@@ -18,32 +25,348 @@ pub(crate) fn reach(sigma: f64) -> i32 {
     }
 }
 
+/// Whether a blur is too weak to be seen.
+pub(crate) fn is_nothing(sigma: f64) -> bool {
+    sigma < 0.03
+}
+
 /// Blurs with a normal distribution. The standard deviations are in pixels.
 pub(crate) fn gaussian(mask: &Mask, sigma_x: f64, sigma_y: f64) -> Mask {
-    // Less than this cannot be seen.
-    if mask.data.is_empty() || (sigma_x < 0.03 && sigma_y < 0.03) {
+    if mask.is_empty() || (is_nothing(sigma_x) && is_nothing(sigma_y)) {
         return mask.clone();
     }
+    let (x, y) = (Axis::new(sigma_x), Axis::new(sigma_y));
+    let area = mask.area.grown(reach(sigma_x), reach(sigma_y));
+    // The grids of the copies stay where they are, whatever the mask covers.
+    let (step_x, step_y) = (1 << x.halvings, 1 << y.halvings);
+    let up = |v: i32, step: i32| v.div_euclid(step) * step;
     let area = Area {
-        x0: mask.area.x0 - reach(sigma_x),
-        y0: mask.area.y0 - reach(sigma_y),
-        x1: mask.area.x1 + reach(sigma_x),
-        y1: mask.area.y1 + reach(sigma_y),
+        x0: up(area.x0, step_x),
+        y0: up(area.y0, step_y),
+        x1: up(area.x1 + step_x - 1, step_x),
+        y1: up(area.y1 + step_y - 1, step_y),
     };
-    let padded = padded(mask, area);
-    let mut data: Vec<f32> = padded.data.iter().map(|v| f32::from(*v)).collect();
-    blur_rows(&mut data, area.width(), sigma_x as f32);
-    let data = blur_columns(data, area.width(), sigma_y as f32);
-    Mask {
-        area,
-        data: data.into_iter().map(|v| (v + 0.5) as u8).collect(),
+    let width = area.width().next_multiple_of(BLOCK);
+    let source = Plane {
+        data: &mask.data[..],
+        width: mask.area.width(),
+        left: (mask.area.x0 - area.x0) as usize,
+        top: (mask.area.y0 - area.y0) as usize,
+    };
+    let halvings = x.halvings.max(y.halvings);
+    let halved = |level: u32| (level < x.halvings, level < y.halvings);
+    // The size after some halvings, with whole blocks again.
+    let size = |level: u32| {
+        let (across, down) = (level.min(x.halvings), level.min(y.halvings));
+        let width = (width >> across).next_multiple_of(BLOCK);
+        (width, area.height() >> down)
+    };
+    let data = if halvings == 0 {
+        filter(&source, size(0), &x, &y)
+    } else {
+        let mut data = halve_mask(&source, size(1), halved(0));
+        for level in 1..halvings {
+            let from = Plane::whole(&data, size(level).0);
+            data = halve(&from, size(level + 1), halved(level));
+        }
+        let from = Plane::whole(&data, size(halvings).0);
+        data = filter(&from, size(halvings), &x, &y);
+        for level in (1..halvings).rev() {
+            let from = Plane::whole(&data, size(level + 1).0);
+            data = double(&from, size(level), halved(level));
+        }
+        let from = Plane::whole(&data, size(1).0);
+        double(&from, size(0), halved(0))
+    };
+    let area = Area {
+        x1: area.x0 + width as i32,
+        ..area
+    };
+    Mask::with_data(area, data)
+}
+
+/// How to blur in one direction.
+struct Axis {
+    /// How many times the size is halved.
+    halvings: u32,
+    /// Half of the weight of a pixel, and then the weights of the neighbours at
+    /// each distance. All of them on one side are half of 65536.
+    weights: Vec<u16>,
+}
+
+impl Axis {
+    fn new(sigma: f64) -> Self {
+        // Halving and doubling adds this much to the variance.
+        let extra = |halvings: u32| 0.5 * (f64::from(4u32.pow(halvings)) - 1.0);
+        let rest = |halvings: u32| {
+            let variance = (sigma * sigma - extra(halvings)) / f64::from(4u32.pow(halvings));
+            variance.max(0.0).sqrt()
+        };
+        let halvings = (1..=10).take_while(|n| rest(*n) >= LEAST).count() as u32;
+        let kernel = kernel(rest(halvings) as f32);
+        let weight = |(i, v): (usize, &f32)| {
+            let part = if i == 0 { 0.5 } else { 1.0 };
+            (v * part * 65536.0 + 0.5) as u16
+        };
+        Self {
+            halvings,
+            weights: kernel.iter().enumerate().map(weight).collect(),
+        }
+    }
+}
+
+/// Numbers for a part of a grid. Everything around it is zero.
+struct Plane<'a, T> {
+    data: &'a [T],
+    width: usize,
+    /// Where it starts.
+    left: usize,
+    top: usize,
+}
+
+impl<'a, T> Plane<'a, T> {
+    fn whole(data: &'a [T], width: usize) -> Self {
+        Self {
+            data,
+            width,
+            left: 0,
+            top: 0,
+        }
+    }
+
+    /// A row, if it is not outside.
+    fn row(&self, y: Option<usize>) -> Option<&'a [T]> {
+        let start = y?.checked_sub(self.top)? * self.width;
+        self.data.get(start..start + self.width)
+    }
+}
+
+/// A number that a filter reads or writes. In between, there are six more bits
+/// than in a mask. That leaves enough room for sums in 16 bits, which the
+/// compiler can do for many pixels at once.
+trait Sample: Copy + Default {
+    fn wide(self) -> u16;
+
+    /// The average of four neighbours with the weights 1, 3, 3 and 1. The
+    /// result has three more bits if there is room for them.
+    fn average(neighbours: [Self; 4]) -> u16;
+
+    /// The first number and a quarter of the way to the second.
+    fn between(a: u16, b: u16) -> Self;
+}
+
+impl Sample for u8 {
+    fn wide(self) -> u16 {
+        u16::from(self) << 6
+    }
+
+    fn average(neighbours: [Self; 4]) -> u16 {
+        let [a, b, c, d] = neighbours.map(u16::from);
+        a + 3 * (b + c) + d
+    }
+
+    fn between(a: u16, b: u16) -> Self {
+        ((3 * a + b + 128) >> 8) as u8
+    }
+}
+
+impl Sample for u16 {
+    fn wide(self) -> u16 {
+        self
+    }
+
+    fn average([a, b, c, d]: [Self; 4]) -> u16 {
+        let (outer, inner) = ((a + d + 1) >> 1, (b + c + 1) >> 1);
+        (3 * inner + outer + 2) >> 2
+    }
+
+    fn between(a: u16, b: u16) -> Self {
+        (3 * a + b + 2) >> 2
+    }
+}
+
+/// Makes the grid of a mask half as wide, half as high, or both.
+fn halve_mask(from: &Plane<u8>, size: (usize, usize), (across, down): (bool, bool)) -> Vec<u16> {
+    let rows = halve_rows(from, size.0, across, |v| v.wide() >> 3);
+    let rows = Plane {
+        top: from.top,
+        ..Plane::whole(&rows, size.0)
+    };
+    // With all these bits, nothing has to be rounded.
+    let sum = |[a, b, c, d]: [u16; 4]| a + 3 * (b + c) + d;
+    halve_columns(&rows, size, down, sum, |v| v << 3)
+}
+
+/// The same for a grid that is already smaller.
+fn halve(from: &Plane<u16>, size: (usize, usize), (across, down): (bool, bool)) -> Vec<u16> {
+    let rows = halve_rows(from, size.0, across, |v| v);
+    let rows = Plane::whole(&rows, size.0);
+    halve_columns(&rows, size, down, Sample::average, |v| v)
+}
+
+fn halve_rows<T: Sample>(
+    from: &Plane<T>,
+    width: usize,
+    across: bool,
+    same: impl Fn(T) -> u16,
+) -> Vec<u16> {
+    let mut data = vec![0; width * (from.data.len() / from.width)];
+    let mut padded = vec![T::default(); 2 * width.max(from.left + from.width) + 2 * PAD];
+    let rows = from.data.chunks_exact(from.width);
+    for (row, out) in rows.zip(data.chunks_exact_mut(width)) {
+        padded[PAD + from.left..][..from.width].copy_from_slice(row);
+        if across {
+            let pairs = padded[PAD - 1..].as_chunks::<2>().0;
+            for ((out, [a, b]), [c, d]) in out.iter_mut().zip(pairs).zip(&pairs[1..]) {
+                *out = T::average([*a, *b, *c, *d]);
+            }
+        } else {
+            for (out, v) in out.iter_mut().zip(&padded[PAD..]) {
+                *out = same(*v);
+            }
+        }
+    }
+    data
+}
+
+fn halve_columns(
+    from: &Plane<u16>,
+    (width, height): (usize, usize),
+    down: bool,
+    average: impl Fn([u16; 4]) -> u16,
+    same: impl Fn(u16) -> u16,
+) -> Vec<u16> {
+    let mut data = vec![0; width * height];
+    let zeros = vec![0; width];
+    for (y, out) in data.chunks_exact_mut(width).enumerate() {
+        if !down {
+            for (out, v) in out.iter_mut().zip(from.row(Some(y)).unwrap_or(&zeros)) {
+                *out = same(*v);
+            }
+            continue;
+        }
+        let y = 2 * y;
+        let rows = [y.checked_sub(1), Some(y), Some(y + 1), Some(y + 2)];
+        let rows = rows.map(|y| from.row(y));
+        if rows == [None; 4] {
+            continue;
+        }
+        let [a, b, c, d] = rows.map(|row| row.unwrap_or(&zeros));
+        for ((((out, a), b), c), d) in out.iter_mut().zip(a).zip(b).zip(c).zip(d) {
+            *out = average([*a, *b, *c, *d]);
+        }
+    }
+    data
+}
+
+/// The opposite of halving. Between two pixels of the smaller grid, each new
+/// one takes most from the closer one.
+fn double<T: Sample>(
+    from: &Plane<u16>,
+    (width, height): (usize, usize),
+    (across, down): (bool, bool),
+) -> Vec<T> {
+    let mut data = vec![T::default(); width * height];
+    let mut padded = vec![0; from.width + 2 * PAD];
+    let mut stretch = |y: usize, out: &mut [u16]| {
+        let Some(row) = from.row(Some(y)) else {
+            out.fill(0);
+            return;
+        };
+        if !across {
+            out.copy_from_slice(&row[..width]);
+            return;
+        }
+        padded[PAD..PAD + from.width].copy_from_slice(row);
+        let before = &padded[PAD - 1..];
+        let sides = before.iter().zip(&before[1..]).zip(&before[2..]);
+        for (out, ((a, b), c)) in out.as_chunks_mut().0.iter_mut().zip(sides) {
+            *out = [u16::between(*b, *a), u16::between(*b, *c)];
+        }
+    };
+    let blend = |here: &[u16], other: &[u16], out: &mut [T]| {
+        for ((out, a), b) in out.iter_mut().zip(here).zip(other) {
+            *out = T::between(*a, *b);
+        }
+    };
+    let mut last = vec![0; width];
+    let mut here = vec![0; width];
+    let mut next = vec![0; width];
+    stretch(0, &mut here);
+    if !down {
+        for (y, out) in data.chunks_exact_mut(width).enumerate() {
+            blend(&here, &here, out);
+            stretch(y + 1, &mut here);
+        }
+        return data;
+    }
+    for (y, both) in data.chunks_exact_mut(2 * width).enumerate() {
+        stretch(y + 1, &mut next);
+        let (first, second) = both.split_at_mut(width);
+        blend(&here, &last, first);
+        blend(&here, &next, second);
+        std::mem::swap(&mut last, &mut here);
+        std::mem::swap(&mut here, &mut next);
+    }
+    data
+}
+
+/// Weighs each pixel and its neighbours in both directions.
+fn filter<A: Sample, B: Sample>(
+    from: &Plane<A>,
+    (width, height): (usize, usize),
+    x: &Axis,
+    y: &Axis,
+) -> Vec<B> {
+    // Only the rows that have something are looked at in the first step.
+    let mut across = vec![0; width * (from.data.len() / from.width)];
+    let mut padded = vec![0; width + 2 * PAD];
+    let rows = from.data.chunks_exact(from.width);
+    for (row, out) in rows.zip(across.chunks_exact_mut(width)) {
+        for (to, v) in padded[PAD + from.left..].iter_mut().zip(row) {
+            *to = v.wide();
+        }
+        for (i, weight) in x.weights.iter().enumerate() {
+            weigh([&padded[PAD - i..], &padded[PAD + i..]], *weight, out);
+        }
+        out.iter_mut().for_each(|sum| *sum = (*sum + 1) >> 1);
+    }
+    let across = Plane {
+        top: from.top,
+        ..Plane::whole(&across, width)
+    };
+    let mut data = vec![B::default(); width * height];
+    let zeros = vec![0; width];
+    let mut sums = vec![0; width];
+    for (row, out) in data.chunks_exact_mut(width).enumerate() {
+        sums.fill(0);
+        for (i, weight) in y.weights.iter().enumerate() {
+            let both = [across.row(row.checked_sub(i)), across.row(Some(row + i))];
+            if both != [None; 2] {
+                let both = both.map(|row| row.unwrap_or(&zeros));
+                weigh(both, *weight, &mut sums);
+            }
+        }
+        for (out, sum) in out.iter_mut().zip(&sums) {
+            let sum = (sum + 1) >> 1;
+            *out = B::between(sum, sum);
+        }
+    }
+    data
+}
+
+/// Adds a part of the pixels on both sides. The sums have one bit more.
+fn weigh([before, after]: [&[u16]; 2], weight: u16, sums: &mut [u16]) {
+    for ((sum, a), b) in sums.iter_mut().zip(before).zip(after) {
+        *sum += ((u32::from(2 * (a + b)) * u32::from(weight)) >> 16) as u16;
     }
 }
 
 /// Averages each pixel with its neighbours several times. The steps of 1/64
 /// between passes are how the original renderer did it.
 pub(crate) fn edges(mask: &Mask, passes: u32) -> Mask {
-    if passes == 0 || mask.data.is_empty() {
+    let ink = mask.ink();
+    if passes == 0 || ink.is_empty() {
         return mask.clone();
     }
     let passes = passes.min(MAX_PASSES);
@@ -52,57 +375,45 @@ pub(crate) fn edges(mask: &Mask, passes: u32) -> Mask {
         4..=7 => 4,
         _ => 5,
     };
-    let mut mask = padded(mask, mask.area.grown(space));
-    let width = mask.area.width();
+    let area = ink.grown(space, space);
+    let mut result = Mask::new(area);
+    result.add(mask, (0, 0));
     if passes > 1 {
-        for v in &mut mask.data {
+        for v in &mut result.data {
             *v = (*v / 2).div_ceil(2);
         }
         for _ in 1..passes {
-            average(&mut mask.data, width);
+            soften(&mut result, area.width());
         }
-        for v in &mut mask.data {
+        for v in &mut result.data {
             *v = ((u32::from(*v) * 255 + 32) / 64) as u8;
         }
     }
-    average(&mut mask.data, width);
-    mask
-}
-
-/// The same mask with empty space around it.
-fn padded(mask: &Mask, area: Area) -> Mask {
-    let mut result = Mask {
-        area,
-        data: vec![0; area.width() * area.height()],
-    };
-    let Area { x0, y0, x1, y1 } = mask.area;
-    for y in y0..y1 {
-        result
-            .row_mut(y, x0, x1)
-            .copy_from_slice(mask.row(y, x0, x1));
-    }
+    soften(&mut result, area.width());
     result
 }
 
-/// One pass with the weights 1, 2, 1 in both directions. The width has to be
-/// at least two.
-fn average(data: &mut [u8], width: usize) {
-    let sums = |row: &[u8], out: &mut [u16]| {
-        let sum = |a: u8, b: u8, c: u8| u16::from(a) + 2 * u16::from(b) + u16::from(c);
-        for (out, v) in out[1..].iter_mut().zip(row.windows(3)) {
-            *out = sum(v[0], v[1], v[2]);
+/// One pass with the weights 1, 2, 1 in both directions, over some columns.
+fn soften(mask: &mut Mask, columns: usize) {
+    let width = mask.area.width();
+    let mut padded = vec![0u16; columns + 2];
+    let mut sums = |row: &[u8], out: &mut [u16]| {
+        for (to, v) in padded[1..=columns].iter_mut().zip(row) {
+            *to = u16::from(*v);
         }
-        out[0] = sum(0, row[0], row[1]);
-        out[width - 1] = sum(row[width - 2], row[width - 1], 0);
+        let neighbours = padded.iter().zip(&padded[1..]).zip(&padded[2..]);
+        for (out, ((a, b), c)) in out.iter_mut().zip(neighbours) {
+            *out = a + 2 * b + c;
+        }
     };
     // Only three rows are needed at a time.
-    let mut above = vec![0; width];
-    let mut here = vec![0; width];
-    let mut below = vec![0; width];
-    sums(&data[..width], &mut here);
-    for start in (0..data.len()).step_by(width) {
-        let (row, rest) = data[start..].split_at_mut(width);
-        match rest.get(..width) {
+    let mut above = vec![0; columns];
+    let mut here = vec![0; columns];
+    let mut below = vec![0; columns];
+    sums(&mask.data[..columns], &mut here);
+    for start in (0..mask.data.len()).step_by(width) {
+        let (row, rest) = mask.data[start..].split_at_mut(width);
+        match rest.get(..columns) {
             Some(next) => sums(next, &mut below),
             None => below.fill(0),
         }
@@ -114,68 +425,9 @@ fn average(data: &mut [u8], width: usize) {
     }
 }
 
-fn blur_rows(data: &mut [f32], width: usize, sigma: f32) {
-    let kernel = kernel(sigma);
-    let mut other = vec![0.0; width];
-    for row in data.chunks_exact_mut(width) {
-        // Rows without anything stay empty.
-        if row.iter().all(|v| *v == 0.0) {
-            continue;
-        }
-        if sigma > SMALL {
-            for _ in 0..3 {
-                moving_average(row, &mut other, sigma);
-                row.copy_from_slice(&other);
-            }
-            continue;
-        }
-        for (x, out) in other.iter_mut().enumerate() {
-            let mut sum = row[x] * kernel[0];
-            for (i, weight) in kernel.iter().enumerate().skip(1) {
-                let left = x.checked_sub(i).map_or(0.0, |x| row[x]);
-                let right = row.get(x + i).copied().unwrap_or(0.0);
-                sum += (left + right) * weight;
-            }
-            *out = sum;
-        }
-        row.copy_from_slice(&other);
-    }
-}
-
-/// Goes through whole rows at a time, which is much faster than one column
-/// after the other.
-fn blur_columns(mut data: Vec<f32>, width: usize, sigma: f32) -> Vec<f32> {
-    let mut result = vec![0.0; data.len()];
-    if sigma > SMALL {
-        let mut sums = vec![0.0f64; width];
-        for _ in 0..3 {
-            moving_average_of_rows(&data, &mut result, &mut sums, sigma);
-            std::mem::swap(&mut data, &mut result);
-        }
-        return data;
-    }
-    let kernel = kernel(sigma);
-    for (y, out) in result.chunks_exact_mut(width).enumerate() {
-        for (i, weight) in kernel.iter().enumerate() {
-            let above = y.checked_sub(i).filter(|_| i > 0);
-            for y in above.into_iter().chain([y + i]) {
-                for (out, v) in out.iter_mut().zip(row_at(&data, width, y)) {
-                    *out += v * weight;
-                }
-            }
-        }
-    }
-    result
-}
-
-/// A row, or nothing if it is outside.
-fn row_at(data: &[f32], width: usize, y: usize) -> &[f32] {
-    data.get(y * width..(y + 1) * width).unwrap_or(&[])
-}
-
 /// The weights of a pixel and its neighbours on one side.
 fn kernel(sigma: f32) -> Vec<f32> {
-    if !(0.03..=SMALL).contains(&sigma) {
+    if sigma < 0.03 {
         return vec![1.0];
     }
     let weight = |i: i32| {
@@ -189,7 +441,7 @@ fn kernel(sigma: f32) -> Vec<f32> {
     let mut kernel: Vec<f32> = if sigma < 0.5 {
         (0..=2).map(weight).collect()
     } else {
-        (0..=(3.0 * sigma).ceil() as i32)
+        (0..=(2.9 * sigma - 0.5).ceil() as i32)
             .map(|i| (-(i * i) as f32 / (2.0 * sigma * sigma)).exp())
             .collect()
     };
@@ -198,95 +450,21 @@ fn kernel(sigma: f32) -> Vec<f32> {
     kernel
 }
 
-/// One of three passes that together are close to a normal distribution.
-struct Average {
-    /// How many neighbours on each side count in full.
-    radius: usize,
-    /// How much the next ones count, so that any width is possible.
-    part: f32,
-    scale: f32,
-}
-
-impl Average {
-    fn new(sigma: f32) -> Self {
-        let variance = sigma * sigma / 3.0;
-        let radius = (((12.0 * variance + 1.0).sqrt() - 1.0) / 2.0).floor();
-        let full = 2.0 * radius + 1.0;
-        let part = full * (radius * (radius + 1.0) - 3.0 * variance)
-            / (6.0 * (variance - (radius + 1.0) * (radius + 1.0)));
-        Self {
-            radius: radius as usize,
-            part,
-            scale: 1.0 / (full + 2.0 * part),
-        }
-    }
-}
-
-fn moving_average(from: &[f32], to: &mut [f32], sigma: f32) {
-    let Average {
-        radius,
-        part,
-        scale,
-    } = Average::new(sigma);
-    let at = |i: usize| from.get(i).copied().unwrap_or(0.0);
-    // More digits keep the running sum exact enough.
-    let mut sum: f64 = (0..=radius).map(|i| f64::from(at(i))).sum();
-    for (x, out) in to.iter_mut().enumerate() {
-        let before = x.checked_sub(radius + 1).map_or(0.0, at);
-        let after = at(x + radius + 1);
-        *out = (sum as f32 + part * (before + after)) * scale;
-        let leaving = x.checked_sub(radius).map_or(0.0, at);
-        sum += f64::from(after) - f64::from(leaving);
-    }
-}
-
-/// The same from top to bottom, for all columns at once.
-fn moving_average_of_rows(from: &[f32], to: &mut [f32], sums: &mut [f64], sigma: f32) {
-    let Average {
-        radius,
-        part,
-        scale,
-    } = Average::new(sigma);
-    let width = sums.len();
-    let empty = vec![0.0; width];
-    let row = |y: Option<usize>| match y.map(|y| row_at(from, width, y)) {
-        Some(row) if !row.is_empty() => row,
-        _ => &empty,
-    };
-    sums.fill(0.0);
-    for y in 0..=radius {
-        for (sum, v) in sums.iter_mut().zip(row(Some(y))) {
-            *sum += f64::from(*v);
-        }
-    }
-    for (y, out) in to.chunks_exact_mut(width).enumerate() {
-        let before = row(y.checked_sub(radius + 1));
-        let after = row(Some(y + radius + 1));
-        let leaving = row(y.checked_sub(radius));
-        let columns = out.iter_mut().zip(sums.iter_mut());
-        let rows = before.iter().zip(after).zip(leaving);
-        for ((out, sum), ((before, after), leaving)) in columns.zip(rows) {
-            *out = (*sum as f32 + part * (before + after)) * scale;
-            *sum += f64::from(*after) - f64::from(*leaving);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn block(size: i32) -> Mask {
-        let area = Area {
+        let mut mask = Mask::new(Area {
             x0: 0,
             y0: 0,
             x1: size,
             y1: size,
-        };
-        Mask {
-            area,
-            data: vec![255; (size * size) as usize],
+        });
+        for y in 0..size {
+            mask.row_mut(y, 0, size).fill(255);
         }
+        mask
     }
 
     /// The sum of everything, the center, and the variance in both directions.
@@ -309,7 +487,14 @@ mod tests {
 
     #[test]
     fn blur_spreads_as_much_as_it_should() {
-        for (sigma_x, sigma_y) in [(1.0, 1.0), (2.5, 0.0), (3.5, 3.5), (12.0, 7.0)] {
+        for (sigma_x, sigma_y) in [
+            (0.4, 0.4),
+            (1.0, 1.0),
+            (1.8, 2.3),
+            (2.6, 0.0),
+            (3.5, 3.5),
+            (12.0, 7.0),
+        ] {
             let size = 60;
             let (sum, x, y, across, down) = measure(&gaussian(&block(size), sigma_x, sigma_y));
             let own = f64::from(size * size) / 12.0;
@@ -330,8 +515,13 @@ mod tests {
     fn soft_edges() {
         let once = edges(&block(4), 1);
         assert_eq!(once.area.x0, -1);
-        assert_eq!(once.row(1, -1, 5), [63, 191, 255, 255, 191, 63]);
-        assert!(edges(&block(4), 1000).row(1, 1, 2)[0] < 255);
+        assert_eq!(once.row(1, -1, 6), [63, 191, 255, 255, 191, 63, 0]);
+        let often = edges(&block(4), 1000);
+        assert!(often.row(1, 1, 2)[0] < 255);
+        // It goes equally far on both sides.
+        let row: Vec<u8> = edges(&block(4), 7).row(1, -4, 10).to_vec();
+        assert!(row[1] > 0 && row[..12].iter().eq(row[..12].iter().rev()));
+        assert_eq!(row[12..], [0, 0]);
         assert_eq!(edges(&block(4), 0), block(4));
     }
 }

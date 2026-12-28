@@ -23,7 +23,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     renderer.add_script_fonts(&script);
     let frame = renderer.render(&script, time.parse()?);
     let mut picture = format!("P6\n{} {}\n255\n", frame.width, frame.height).into_bytes();
-    for pixel in frame.pixels.chunks_exact(4) {
+    for pixel in frame.pixels.as_chunks::<4>().0 {
         let behind = (128 * (255 - u32::from(pixel[3])) + 127) / 255;
         picture.extend(
             pixel[..3]

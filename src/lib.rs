@@ -39,7 +39,7 @@ mod unicode;
 pub use color::{Color, Rgb};
 pub use drawing::{DrawCommand, Point, parse_drawing};
 pub use embedded::EmbeddedFile;
-pub use render::{Frame, Renderer};
+pub use render::{Frame, Layer, Mask, Rect, Renderer};
 pub use script::{
     BorderStyle, Effect, Event, Script, ScriptInfo, Style, Warning, WarningKind, WrapStyle,
 };

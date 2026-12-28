@@ -220,7 +220,7 @@ impl Font {
                 .rev()
                 .find(|base| buffer.glyphs[*base].kind != Kind::Mark);
             let middle = |i: usize| {
-                let bounds = self.outline(buffer.glyphs[i].id).bounds()?;
+                let bounds = self.outline(buffer.glyphs[i].id).bounds?;
                 Some(f64::midpoint(bounds.min.x, bounds.max.x))
             };
             let position = match base.and_then(|base| Some((middle(base)?, base))) {

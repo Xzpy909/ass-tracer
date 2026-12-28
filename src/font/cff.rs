@@ -351,7 +351,11 @@ impl<'a> Machine<'a> {
         let six = |v: &[f64]| [v[0], v[1], v[2], v[3], v[4], v[5]];
         match operator {
             // rlineto
-            5 => v.chunks_exact(2).for_each(|d| self.line(d[0], d[1])),
+            5 => v
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .for_each(|d| self.line(d[0], d[1])),
             // hlineto, vlineto
             6 | 7 => {
                 for (i, d) in v.iter().enumerate() {
@@ -363,23 +367,31 @@ impl<'a> Machine<'a> {
                 }
             }
             // rrcurveto
-            8 => v.chunks_exact(6).for_each(|d| self.curve(six(d))),
+            8 => v.as_chunks::<6>().0.iter().for_each(|d| self.curve(six(d))),
             // rcurveline
             24 if v.len() >= 2 => {
                 let (curves, line) = v.split_at(v.len() - 2);
-                curves.chunks_exact(6).for_each(|d| self.curve(six(d)));
+                curves
+                    .as_chunks::<6>()
+                    .0
+                    .iter()
+                    .for_each(|d| self.curve(six(d)));
                 self.line(line[0], line[1]);
             }
             // rlinecurve
             25 if v.len() >= 6 => {
                 let (lines, curve) = v.split_at(v.len() - 6);
-                lines.chunks_exact(2).for_each(|d| self.line(d[0], d[1]));
+                lines
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .for_each(|d| self.line(d[0], d[1]));
                 self.curve(six(curve));
             }
             // vvcurveto
             26 => {
                 let (mut dx, v) = v.split_at(v.len() % 4);
-                for d in v.chunks_exact(4) {
+                for d in v.as_chunks::<4>().0 {
                     let first = dx.first().copied().unwrap_or(0.0);
                     self.curve([first, d[0], d[1], d[2], 0.0, d[3]]);
                     dx = &[];
@@ -388,7 +400,7 @@ impl<'a> Machine<'a> {
             // hhcurveto
             27 => {
                 let (mut dy, v) = v.split_at(v.len() % 4);
-                for d in v.chunks_exact(4) {
+                for d in v.as_chunks::<4>().0 {
                     let first = dy.first().copied().unwrap_or(0.0);
                     self.curve([d[0], first, d[1], d[2], d[3], 0.0]);
                     dy = &[];
@@ -402,7 +414,7 @@ impl<'a> Machine<'a> {
                 } else {
                     0.0
                 };
-                for (i, d) in v.chunks_exact(4).enumerate() {
+                for (i, d) in v.as_chunks::<4>().0.iter().enumerate() {
                     let extra = if i + 1 == count { last } else { 0.0 };
                     if (i % 2 == 0) == (operator == 31) {
                         self.curve([d[0], 0.0, d[1], d[2], extra, d[3]]);

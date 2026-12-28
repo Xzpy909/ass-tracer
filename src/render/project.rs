@@ -1,8 +1,8 @@
+//! Turning and slanting letters.
+
 use super::Scale;
-use super::format::Format;
-use super::layout::Glyph;
+use super::event::Look;
 use crate::drawing::Point;
-use crate::path::Polygon;
 
 /// The distance of the eye from the screen, in pixels of the video.
 const DISTANCE: f64 = 312.5;
@@ -10,86 +10,141 @@ const DISTANCE: f64 = 312.5;
 /// How much closer to the eye than the screen anything can get.
 const CLOSEST: f64 = 1.0 / 16.0;
 
-/// Moves a glyph from its own coordinates to the screen.
-pub(super) enum Projection {
-    /// Nothing but moving and stretching.
-    Move { offset: Point, aspect: f64 },
-    /// With rotation or slant: three rows for x, y and depth. The results for
-    /// x and y have to be divided by the depth.
-    Turn { rows: [[f64; 3]; 3], closest: f64 },
+/// How text with a certain look is turned around a center.
+#[derive(Debug)]
+pub(super) struct Turn {
+    /// How far to the right, down and away from the viewer a point goes for
+    /// each step to the right and down in the upright text.
+    rows: [[f64; 2]; 3],
+    slant: Point,
+    distance: f64,
+    aspect: f64,
 }
 
-impl Projection {
-    /// The center is the point that everything turns around, and like the
-    /// place of the glyph it is meant before the correction of the aspect.
-    pub(super) fn new(glyph: &Glyph, format: &Format, center: Point, scale: Scale) -> Self {
-        let aspect = scale.aspect;
-        if format.rotation == [0.0; 3] && format.shear == Point::default() {
-            return Self::Move {
-                offset: Point {
-                    x: glyph.x * aspect,
-                    y: glyph.y,
-                },
-                aspect,
-            };
+/// How a letter gets from where it is upright to the screen, both seen from
+/// its own start.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Local {
+    /// Three rows for x, y and depth. The results for x and y have to be
+    /// divided by the depth.
+    pub(super) rows: [[f64; 3]; 3],
+    /// The least depth.
+    pub(super) closest: f64,
+}
+
+impl Turn {
+    /// Returns `None` for upright text.
+    pub(super) fn new(look: &Look, scale: Scale) -> Option<Self> {
+        if look.rotation == [0.0; 3] && look.shear == Point::default() {
+            return None;
         }
-        let [(sin_x, cos_x), (sin_y, cos_y), (sin_z, cos_z)] = format
-            .rotation
-            .map(|angle| (angle % 360.0).to_radians().sin_cos());
+        let [(sin_x, cos_x), (sin_y, cos_y), (sin_z, cos_z)] = look.rotation.map(|angle| {
+            let (sin, cos) = (angle % 360.0).to_radians().sin_cos();
+            // Half and quarter turns should be exactly that.
+            let clean = |v: f64| if v.abs() < 1e-12 { 0.0 } else { v };
+            (clean(sin), clean(cos))
+        });
         // Without a size there is nothing to slant.
         let ratio = |a: f64, b: f64| if b > 0.0 { a / b } else { 0.0 };
-        let slant_x = format.shear.x * ratio(format.scale.x, format.scale.y);
-        let slant_y = format.shear.y * ratio(format.scale.y, format.scale.x);
-        let distance = DISTANCE * scale.blur_y;
-        // Each row says how a coordinate depends on x, on y, and on neither.
-        // Letters lean over from their top, not from their baseline.
-        let x = [1.0, slant_x, glyph.x - center.x + glyph.ascent * slant_x];
-        let y = [slant_y, 1.0, glyph.y - center.y];
-        let column = |i: usize| {
+        let column = |x: f64, y: f64| {
             // Around the axis towards the viewer, where positive angles turn
             // against the clock.
-            let (x, y) = (x[i] * cos_z + y[i] * sin_z, y[i] * cos_z - x[i] * sin_z);
+            let (x, y) = (x * cos_z + y * sin_z, y * cos_z - x * sin_z);
             // Around the horizontal axis.
             let (y, z) = (y * cos_x, -y * sin_x);
             // Around the vertical axis.
-            let (x, z) = (x * cos_y - z * sin_y, x * sin_y + z * cos_y);
-            let z = if i == 2 { z + distance } else { z };
+            [x * cos_y - z * sin_y, y, x * sin_y + z * cos_y]
+        };
+        let (right, down) = (column(1.0, 0.0), column(0.0, 1.0));
+        Some(Self {
+            rows: std::array::from_fn(|i| [right[i], down[i]]),
+            slant: Point {
+                x: look.shear.x * ratio(look.scale.x, look.scale.y),
+                y: look.shear.y * ratio(look.scale.y, look.scale.x),
+            },
+            distance: DISTANCE * scale.blur_y,
+            aspect: scale.aspect,
+        })
+    }
+
+    /// Finds out where a letter goes, as the distance from the center on the
+    /// screen, and how it is turned there. Its place and its ascent are those
+    /// of the upright text, where the place counts from the center as well.
+    pub(super) fn place(&self, at: Point, ascent: f64) -> (Point, Local) {
+        let Self {
+            rows,
+            slant,
+            distance,
+            aspect,
+        } = self;
+        let row = |i: usize, x: f64, y: f64| rows[i][0] * x + rows[i][1] * y;
+        // Letters lean over from their top, not from their baseline.
+        let start = (at.x + ascent * slant.x, at.y);
+        let [x, y, z] = [0, 1, 2].map(|i| row(i, start.0, start.1));
+        let closest = distance * CLOSEST;
+        let depth = z + distance;
+        // Everything is divided by this. If the start of the letter itself
+        // is too close, the rest of it might still be visible.
+        let unit = depth.max(closest);
+        let (scale_x, scale_y) = (distance * aspect / unit, distance / unit);
+        let origin = Point {
+            x: x * scale_x,
+            y: y * scale_y,
+        };
+        let linear = [0, 1, 2].map(|i| [row(i, 1.0, slant.y), row(i, slant.x, 1.0)]);
+        let depths = [linear[2][0] / unit, linear[2][1] / unit, depth / unit];
+        let other = |linear: [f64; 2], scale: f64, start: f64, origin: f64| {
             [
-                z * center.x * aspect + x * distance * aspect,
-                z * center.y + y * distance,
-                z,
+                linear[0] * scale - origin * depths[0],
+                linear[1] * scale - origin * depths[1],
+                start * scale - origin * depths[2],
             ]
         };
-        let columns = [column(0), column(1), column(2)];
-        Self::Turn {
-            rows: std::array::from_fn(|row| columns.map(|column| column[row])),
-            closest: distance * CLOSEST,
+        let local = Local {
+            rows: [
+                other(linear[0], scale_x, x, origin.x),
+                other(linear[1], scale_y, y, origin.y),
+                depths,
+            ],
+            closest: closest / unit,
+        };
+        (origin, local)
+    }
+
+    /// Whether everything keeps its size, wherever the center is.
+    pub(super) fn is_flat(&self) -> bool {
+        self.rows[2] == [0.0; 2]
+    }
+}
+
+impl Local {
+    pub(super) fn apply(&self, p: Point) -> Point {
+        let [x, y, z] = self.rows.map(|row| row[0] * p.x + row[1] * p.y + row[2]);
+        let z = z.max(self.closest);
+        // Broken scripts can have infinite sizes and angles.
+        let safe = |v: f64| if v.is_nan() { 0.0 } else { v.clamp(-1e7, 1e7) };
+        Point {
+            x: safe(x / z),
+            y: safe(y / z),
         }
     }
 
-    pub(super) fn apply(&self, mut polygons: Vec<Polygon>) -> Vec<Polygon> {
-        for p in polygons.iter_mut().flatten() {
-            *p = self.point(*p);
-        }
-        polygons
+    /// By how much lengths grow at most in a rectangle.
+    pub(super) fn growth(&self, corners: [Point; 4]) -> f64 {
+        let [x, y, z] = self.rows;
+        let depth = |p: Point| (z[0] * p.x + z[1] * p.y + z[2]).max(self.closest);
+        let least = corners.map(depth).into_iter().fold(f64::INFINITY, f64::min);
+        let longest = (x[0].hypot(y[0])).max(x[1].hypot(y[1]));
+        longest / least
     }
 
-    fn point(&self, p: Point) -> Point {
-        match self {
-            Self::Move { offset, aspect } => Point {
-                x: p.x * aspect + offset.x,
-                y: p.y + offset.y,
-            },
-            Self::Turn { rows, closest } => {
-                let [x, y, z] = rows.map(|row| row[0] * p.x + row[1] * p.y + row[2]);
-                let z = z.max(*closest);
-                // Broken scripts can have infinite sizes and angles.
-                let safe = |v: f64| if v.is_nan() { 0.0 } else { v.clamp(-1e7, 1e7) };
-                Point {
-                    x: safe(x / z),
-                    y: safe(y / z),
-                }
-            }
-        }
+    /// Whether the letter is seen from behind, which turns contours around.
+    /// This is unknown if a part of it is too close.
+    pub(super) fn is_mirrored(&self, corners: [Point; 4]) -> Option<bool> {
+        let [x, y, z] = self.rows;
+        let visible = |p: Point| z[0] * p.x + z[1] * p.y + z[2] > self.closest;
+        let turned = x[0] * (y[1] * z[2] - y[2] * z[1]) - x[1] * (y[0] * z[2] - y[2] * z[0])
+            + x[2] * (y[0] * z[1] - y[1] * z[0]);
+        corners.into_iter().all(visible).then_some(turned < 0.0)
     }
 }
