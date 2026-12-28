@@ -65,13 +65,6 @@ pub(super) struct Cost {
     pub(super) memory: usize,
 }
 
-impl Cost {
-    /// Whether it is worth finding out what a part of a run takes.
-    fn is_high(self) -> bool {
-        self.time > 1 << 20 || self.memory > 1 << 22
-    }
-}
-
 /// What there is around the letters of a run. Everything is in pixels.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Effects {
@@ -482,9 +475,8 @@ impl Run {
     }
 
     /// What it takes with all letters, whether they are still missing or not.
-    /// It is only exact for large things.
     pub(super) fn cost(&self, view: View) -> Cost {
-        if view.window.is_some() && self.most.is_high() {
+        if view.window.is_some() {
             self.whole_cost(view)
         } else {
             self.most
@@ -500,36 +492,48 @@ impl Run {
         } else {
             (1, 1)
         };
-        let (x, y) = self.softness;
-        let has_shadow = self.effects.shadow != (0, 0);
-        let own = 2 * masks - 1 + usize::from(has_shadow);
         let mut cost = Cost {
             time: self.effort(view),
-            memory: own.saturating_mul(window.grown(x, y).size()),
+            ..Cost::default()
         };
-        // Most of the time, few letters count, or none at all.
-        let mut slow = HashSet::new();
-        let mut last = None;
+        // Most of the area can be empty if the letters are not in a line. Only
+        // the part with letters is kept.
+        let mut touched = Area::default();
+        let mut known = HashSet::new();
         for letter in &self.letters {
             let (pixel, step) = letter.start(view);
             let visible = letter.area.moved(pixel.0, pixel.1).intersect(&window);
             if visible.is_empty() {
                 continue;
             }
-            let own = (letter.pen.number, letter.shape.number(), step);
-            let is_new = last.replace(own) != Some(own);
+            touched = touched.union(&visible);
             let is_large = letter.area.size() > LARGE_LETTER;
-            if is_new || is_large {
-                cost.memory = cost.memory.saturating_add(masks * visible.size());
-            }
+            let own = (letter.pen.number, letter.shape.number(), step);
             let mut time = 10_000 + masks * visible.size();
-            let lines = letter.pen.effort(&letter.shape, around);
-            if lines > 0 && (is_large || slow.insert(own)) {
+            if is_large || known.insert(own) {
+                // Small ones are made as a whole.
+                let size = if is_large { visible } else { letter.area }.size();
+                cost.memory = cost.memory.saturating_add(masks * size);
+                let lines = letter.pen.effort(&letter.shape, around);
                 time = time.saturating_add(edges.saturating_mul(lines));
             }
             cost.time = cost.time.saturating_add(time);
         }
+        if !self.lines.is_empty() || !self.boxes.is_empty() || self.is_crowded {
+            touched = window;
+        }
+        let (x, y) = self.softness;
+        // One more is for the shadow, or for an outline without the letters.
+        let own = masks + usize::from(self.effects.has_outline || self.effects.shadow != (0, 0));
+        let own = own.saturating_mul(touched.grown(x, y).size());
+        cost.memory = cost.memory.saturating_add(own);
         cost
+    }
+
+    /// Forgets the masks that were not used for the picture with this number.
+    fn forget(&self, now: u64) {
+        let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        made.retain(|made| made.used == now);
     }
 
     /// Makes the masks.
@@ -748,6 +752,14 @@ impl MissingLetter {
 }
 
 impl Layers {
+    /// The size of all masks that were made so far.
+    pub(super) fn bytes(&self) -> usize {
+        let others = self.shadows.iter().chain([&self.rim]);
+        let masks = others.filter_map(OnceLock::get);
+        let masks = masks.chain([&self.fill, &self.outline]);
+        masks.map(|mask| mask.data.len()).sum()
+    }
+
     /// The outline, with or without the letters.
     pub(super) fn outline(&self, with_letters: bool) -> &Arc<Mask> {
         if with_letters {
@@ -793,6 +805,11 @@ pub(super) struct Store {
     now: u64,
     /// Whether anything was asked for since the last time it was tidied up.
     was_used: bool,
+    /// The bytes of the masks of all letters.
+    letters: usize,
+    /// About how many bytes the masks of runs have that were made since old
+    /// ones were forgotten.
+    added: usize,
     /// The memory of all masks.
     pub(super) pool: Arc<Pool>,
 }
@@ -852,9 +869,33 @@ impl Store {
             entry.used == now || Arc::strong_count(&entry.value) > 1
         }
         self.runs.retain(|_, run| is_used(run, now));
-        let bytes: usize = self.pens.values().map(|pen| pen.value.bytes()).sum();
+        let bytes = |pens: &HashMap<Vec<u64>, Entry<Pen>>| -> usize {
+            pens.values().map(|pen| pen.value.bytes()).sum()
+        };
+        let all = bytes(&self.pens);
         self.pens
-            .retain(|_, pen| is_used(pen, now) || (bytes <= limit && now > pen.born + 1));
+            .retain(|_, pen| is_used(pen, now) || (all <= limit && now > pen.born + 1));
+        // What moves needs others for each picture.
+        self.letters = bytes(&self.pens);
+        if self.letters > limit.saturating_mul(8) {
+            self.pens.values().for_each(|pen| pen.value.forget());
+            self.letters = 0;
+        }
+        if self.added > limit.saturating_mul(8) {
+            self.runs.values().for_each(|run| run.value.forget(now));
+            self.added = 0;
+        }
+    }
+
+    /// The bytes of the masks of all letters.
+    pub(super) fn letters(&self) -> usize {
+        self.letters
+    }
+
+    /// Notes that a run gets new masks of about this many bytes.
+    pub(super) fn add(&mut self, bytes: usize) {
+        self.was_used = true;
+        self.added = self.added.saturating_add(bytes);
     }
 }
 

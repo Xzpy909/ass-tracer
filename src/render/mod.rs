@@ -45,8 +45,10 @@ const LIMIT: Duration = Duration::from_millis(250);
 /// How many times longer all events of a picture may take together.
 const EVENTS: usize = 8;
 
-/// How many bytes the masks of a picture may have for each of its pixels.
-const MEMORY: usize = 256;
+/// How many bytes the masks of a picture may have for each of its pixels, and
+/// at most. Honest scripts with thousands of signs need half as much.
+const MEMORY: usize = 512;
+const MAX_MEMORY: usize = 1 << 31;
 
 /// A picture to lay over the video.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -245,7 +247,8 @@ impl Renderer {
     /// Choosing the letters may take as long again, and so may reading their
     /// shapes from the fonts. All events of a picture together may take eight
     /// times as long, and there is a limit for their memory. What is too much
-    /// for one picture comes with the next ones. With `None`, there are only
+    /// for one picture comes with the next ones, unless there is no memory for
+    /// everything at once. With `None`, there are only
     /// the limits for files that make no sense, and fonts and scripts of
     /// strangers can stop the program.
     ///
@@ -399,6 +402,7 @@ impl Renderer {
         let most = limit.saturating_mul(EVENTS);
         let pixels = screen.size().max(1 << 20);
         self.fonts.start_picture(limit);
+        let letters = self.store.letters();
         let mut shared = Shared {
             script,
             fonts: &mut self.fonts,
@@ -410,7 +414,10 @@ impl Renderer {
                 shaping: most,
                 drawing: most,
                 painting: most,
-                memory: self.limit.map_or(usize::MAX, |_| MEMORY * pixels),
+                memory: self.limit.map_or(usize::MAX, |_| {
+                    let most = MEMORY.saturating_mul(pixels).min(MAX_MEMORY);
+                    most.saturating_sub(letters)
+                }),
             },
             colors: Conversion::new(script.info.color_space(), self.color_space),
         };

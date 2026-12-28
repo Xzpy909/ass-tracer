@@ -111,6 +111,8 @@ pub(super) struct Kept {
     /// What it took of [`Left::painting`] and [`Left::memory`].
     painting: usize,
     memory: usize,
+    /// The part of the memory that is not for runs.
+    others: usize,
     /// Whether some of it has to wait for the next picture, because there was
     /// too much to do.
     is_waiting: bool,
@@ -152,7 +154,17 @@ struct KeptRun {
     start: Point,
     pixel: (i32, i32),
     /// The masks of those of its pieces that are visible.
-    layers: Vec<(Area, Later<Layers>)>,
+    layers: Vec<Piece>,
+}
+
+/// The masks of a piece of a run.
+#[derive(Debug)]
+struct Piece {
+    area: Area,
+    layers: Later<Layers>,
+    /// Whether this is the event whose memory they count for. Others can use
+    /// them as well.
+    is_own: bool,
 }
 
 /// Masks of a run that somebody has to make.
@@ -216,6 +228,7 @@ impl Kept {
             is_heavy: false,
             painting: 0,
             memory: 0,
+            others: 0,
             is_waiting: false,
             is_unfinished: false,
             clip: None,
@@ -329,7 +342,7 @@ impl Kept {
         // The shape to clip with, and the box behind everything.
         let has_clip = self.program.shape_clip.is_some();
         let has_box = self.moment.event_box.is_some();
-        let mut own = 0;
+        let (mut own, mut clipped_all) = (0, 0);
         if has_clip {
             own += self.clip_area(scale).intersect(&shared.screen).size();
             left.drawing = left.drawing.saturating_sub(effort);
@@ -391,10 +404,13 @@ impl Kept {
                 }
                 let (layers, is_first) = kept.run.layers(view, now);
                 let is_missing = layers.get().is_none();
-                let cost = if is_first {
-                    kept.run.cost(view)
-                } else {
-                    Cost::default()
+                let cost = match layers.get() {
+                    _ if !is_first => Cost::default(),
+                    None => kept.run.cost(view),
+                    Some(layers) => Cost {
+                        time: 0,
+                        memory: layers.bytes(),
+                    },
                 };
                 let visible = visible.unwrap_or(kept.run.area).size();
                 let visible = visible.min(shared.screen.size());
@@ -405,6 +421,7 @@ impl Kept {
                 if !has_time {
                     left.drawing = 0;
                 }
+                clipped_all += clipped;
                 let memory = cost.memory.saturating_add(clipped);
                 if !has_time || !left.take(count * visible / PAINTED, memory) {
                     self.is_waiting = true;
@@ -412,15 +429,21 @@ impl Kept {
                 }
                 if is_missing {
                     left.drawing -= cost.time;
+                    shared.store.add(cost.memory);
                     jobs.push(Job {
                         run: Arc::clone(&kept.run),
                         view,
                         layers: Arc::clone(&layers),
                     });
                 }
-                kept.layers.push((*piece, layers));
+                kept.layers.push(Piece {
+                    area: *piece,
+                    layers,
+                    is_own: is_first,
+                });
             }
         }
+        self.others = own + clipped_all;
         self.painting = shared.left.painting - left.painting;
         self.memory = shared.left.memory - left.memory;
         shared.left = left;
@@ -595,16 +618,16 @@ impl Kept {
         self.clip_layers(&mut layers, shared.screen, scale, tools);
         self.add_box(&mut layers, shared, scale, &place);
         self.layers = layers;
+        // Now it is known how large everything is.
+        let own = self.runs.iter().flat_map(|kept| &kept.layers);
+        let own = own.filter(|piece| piece.is_own);
+        let own = own.filter_map(|piece| piece.layers.get());
+        self.memory = self.others + own.map(Layers::bytes).sum::<usize>();
         true
     }
 
     /// Finds out how a piece of a run is drawn at a time.
-    fn drawn<'a>(
-        &'a self,
-        kept: &'a KeptRun,
-        (piece, layers): &'a (Area, Later<Layers>),
-        time: f64,
-    ) -> Option<Drawn<'a>> {
+    fn drawn<'a>(&'a self, kept: &'a KeptRun, piece: &'a Piece, time: f64) -> Option<Drawn<'a>> {
         let run = &self.arrangement.runs[kept.index];
         let format = &self.moment.formats[run.format].0;
         let progress = run.syllable.map(|syllable| {
@@ -625,8 +648,8 @@ impl Kept {
             .is_some_and(|syllable| syllable.kind != KaraokeKind::Instant);
         Some(Drawn {
             kept,
-            limits: piece.moved(kept.pixel.0, kept.pixel.1),
-            layers: layers.get()?,
+            limits: piece.area.moved(kept.pixel.0, kept.pixel.1),
+            layers: piece.layers.get()?,
             format,
             progress,
             waits: run
