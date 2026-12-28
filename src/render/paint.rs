@@ -67,19 +67,31 @@ impl Layer {
         }
     }
 
-    /// Paints some columns of a row. The pixels start with the first of them.
-    fn paint(&self, pixels: &mut [u8], y: i32, (x0, x1): (i32, i32), row: &mut Vec<u8>) {
-        let coverage = self.mask.row(y - self.y, x0 - self.x, x1 - self.x);
-        let Rgb { r, g, b } = self.color;
-        let color = [r, g, b, 255];
-        let Some((shape, inverse)) = &self.shape else {
-            blend(pixels, coverage, color, self.opacity);
-            return;
-        };
-        row.clear();
-        row.extend_from_slice(coverage);
-        clip(row, shape, *inverse, y, x0);
-        blend(pixels, row, color, self.opacity);
+    /// Paints a part of its area. The pixels start with the first one of that
+    /// part, and rows are `stride` bytes apart. If this is the `FIRST` layer,
+    /// nothing is left of what was there before.
+    fn paint<const FIRST: bool>(
+        &self,
+        pixels: &mut [u8],
+        stride: usize,
+        part: &Area,
+        buffer: &mut Vec<u8>,
+    ) {
+        let ink = Ink::new(self.color, self.opacity);
+        let width = part.width();
+        let rows = pixels.chunks_mut(stride).zip(part.y0..part.y1);
+        let coverage = self.mask.rows(part.moved(-self.x, -self.y));
+        for ((pixels, y), coverage) in rows.zip(coverage) {
+            let pixels = &mut pixels[..4 * width];
+            if let Some((shape, inverse)) = &self.shape {
+                buffer.clear();
+                buffer.extend_from_slice(coverage);
+                clip(buffer, shape, *inverse, y, part.x0);
+                ink.paint::<FIRST>(pixels, buffer);
+            } else {
+                ink.paint::<FIRST>(pixels, coverage);
+            }
+        }
     }
 
     /// The mask without what the shape hides, and where its zero point is.
@@ -132,54 +144,67 @@ fn divide(value: u16) -> u8 {
     ((u32::from(value + 128) * 257) >> 16) as u8
 }
 
-/// Paints over pixels with a colour that covers them in part.
-fn blend(pixels: &mut [u8], coverage: &[u8], color: [u8; 4], opacity: u8) {
-    let (blocks, rest) = coverage.as_chunks::<BLOCK>();
-    let (pixels, pixels_left) = pixels.split_at_mut(4 * BLOCK * blocks.len());
-    let solid: [u8; 4 * BLOCK] = std::array::from_fn(|i| color[i % 4]);
-    let pixels = pixels.as_chunks_mut::<{ 4 * BLOCK }>().0.iter_mut();
-    for (pixels, coverage) in pixels.zip(blocks) {
-        if *coverage == [0; BLOCK] {
-            continue;
-        }
-        if opacity == 255 && *coverage == [255; BLOCK] {
-            *pixels = solid;
-            continue;
-        }
-        blend_block(pixels, coverage, &solid, opacity);
-    }
-    if !rest.is_empty() {
-        let mut block = [0; 4 * BLOCK];
-        let mut coverage = [0; BLOCK];
-        block[..pixels_left.len()].copy_from_slice(pixels_left);
-        coverage[..rest.len()].copy_from_slice(rest);
-        blend_block(&mut block, &coverage, &solid, opacity);
-        pixels_left.copy_from_slice(&block[..pixels_left.len()]);
-    }
+/// A colour that covers pixels in part.
+struct Ink {
+    /// For as many pixels as a block has.
+    color: [u8; 4 * BLOCK],
+    opacity: u8,
 }
 
-/// This is written in small steps because the compiler makes each of them fast
-/// on its own.
-#[inline(always)]
-fn blend_block(
-    pixels: &mut [u8; 4 * BLOCK],
-    coverage: &[u8; BLOCK],
-    color: &[u8; 4 * BLOCK],
-    opacity: u8,
-) {
-    let opacity = u16::from(opacity);
-    let divided = |v: [u16; 16]| v.map(|v| ((u32::from(v + 128) * 257) >> 16) as u16);
-    let four_pixels = pixels.as_chunks_mut::<16>().0.iter_mut();
-    for (pixels, coverage) in four_pixels.zip(coverage.as_chunks::<4>().0) {
-        let mut alpha: [u16; 16] = std::array::from_fn(|i| u16::from(coverage[i / 4]));
-        if opacity < 255 {
-            alpha = divided(alpha.map(|v| v * opacity));
+impl Ink {
+    fn new(Rgb { r, g, b }: Rgb, opacity: u8) -> Self {
+        Self {
+            color: std::array::from_fn(|i| [r, g, b, 255][i % 4]),
+            opacity,
         }
-        // Both parts together are at most 255 * 255.
-        let mix = std::array::from_fn(|i| {
-            u16::from(color[i]) * alpha[i] + u16::from(pixels[i]) * (255 - alpha[i])
-        });
-        *pixels = divided(mix).map(|v| v as u8);
+    }
+
+    /// Paints over pixels, or replaces them if this is the `FIRST` layer.
+    fn paint<const FIRST: bool>(&self, pixels: &mut [u8], coverage: &[u8]) {
+        let (blocks, rest) = coverage.as_chunks::<BLOCK>();
+        let (pixels, pixels_left) = pixels.as_chunks_mut::<{ 4 * BLOCK }>();
+        for (pixels, coverage) in pixels.iter_mut().zip(blocks) {
+            if *coverage == [0; BLOCK] {
+                if FIRST {
+                    *pixels = [0; 4 * BLOCK];
+                }
+            } else if self.opacity == 255 && *coverage == [255; BLOCK] {
+                *pixels = self.color;
+            } else {
+                self.paint_block::<FIRST>(pixels, coverage);
+            }
+        }
+        if !rest.is_empty() {
+            let mut block = [0; 4 * BLOCK];
+            let mut coverage = [0; BLOCK];
+            block[..pixels_left.len()].copy_from_slice(pixels_left);
+            coverage[..rest.len()].copy_from_slice(rest);
+            self.paint_block::<FIRST>(&mut block, &coverage);
+            pixels_left.copy_from_slice(&block[..pixels_left.len()]);
+        }
+    }
+
+    /// This is written in small steps because the compiler makes each of them
+    /// fast on its own.
+    #[inline(always)]
+    fn paint_block<const FIRST: bool>(&self, pixels: &mut [u8; 4 * BLOCK], coverage: &[u8; BLOCK]) {
+        let color = &self.color;
+        let opacity = u16::from(self.opacity);
+        let divided = |v: [u16; 16]| v.map(|v| ((u32::from(v + 128) * 257) >> 16) as u16);
+        let four_pixels = pixels.as_chunks_mut::<16>().0.iter_mut();
+        for (pixels, coverage) in four_pixels.zip(coverage.as_chunks::<4>().0) {
+            let mut alpha: [u16; 16] = std::array::from_fn(|i| u16::from(coverage[i / 4]));
+            if opacity < 255 {
+                alpha = divided(alpha.map(|v| v * opacity));
+            }
+            let mix = std::array::from_fn(|i| {
+                let new = u16::from(color[i]) * alpha[i];
+                // Both parts together are at most 255 * 255.
+                let old = u16::from(pixels[i]) * (255 - alpha[i]);
+                if FIRST { new } else { new + old }
+            });
+            *pixels = divided(mix).map(|v| v as u8);
+        }
     }
 }
 
@@ -188,8 +213,8 @@ fn blend_block(
 pub(super) struct Changes {
     width: i32,
     height: i32,
-    /// The columns to paint in each band.
-    bands: Vec<Vec<(i32, i32)>>,
+    /// The parts of each band that have to be painted.
+    bands: Vec<Vec<Area>>,
 }
 
 impl Changes {
@@ -222,17 +247,18 @@ impl Changes {
             return;
         }
         let bands = area.y0 as usize / BAND..(area.y1 as usize).div_ceil(BAND);
-        // Whole blocks are faster.
-        let block = BLOCK as i32;
-        let x0 = area.x0 / block * block;
-        let x1 = ((area.x1 + block - 1) / block * block).min(self.width);
-        for band in &mut self.bands[bands] {
+        for i in bands {
+            let part = Area {
+                y0: area.y0.max((i * BAND) as i32),
+                y1: area.y1.min(((i + 1) * BAND) as i32),
+                ..area
+            };
             // Most of the time, this is close to what was added last.
-            match band.last_mut() {
-                Some(last) if last.0 <= x1 && x0 <= last.1 => {
-                    *last = (last.0.min(x0), last.1.max(x1));
+            match self.bands[i].last_mut() {
+                Some(last) if last.x0 <= part.x1 && part.x0 <= last.x1 => {
+                    *last = last.union(&part);
                 }
-                _ => band.push((x0, x1)),
+                _ => self.bands[i].push(part),
             }
         }
     }
@@ -275,17 +301,8 @@ impl Changes {
 
     /// The smallest rectangle around all changes.
     pub(super) fn bounds(&self) -> Area {
-        let rows = |i: usize| (i * BAND) as i32;
-        let bands = self.bands.iter().enumerate();
-        let areas = bands.flat_map(|(i, band)| {
-            band.iter().map(move |(x0, x1)| Area {
-                x0: *x0,
-                y0: rows(i),
-                x1: *x1,
-                y1: rows(i + 1).min(self.height),
-            })
-        });
-        areas.fold(Area::default(), |all, area| all.union(&area))
+        let parts = self.bands.iter().flatten();
+        parts.fold(Area::default(), |all, part| all.union(part))
     }
 
     /// Paints everything that has changed, and forgets the changes.
@@ -300,7 +317,7 @@ impl Changes {
             join(band);
         }
         let columns = self.bands.iter().map(|band| {
-            let widths = band.iter().map(|(x0, x1)| (x1 - x0) as usize);
+            let widths = band.iter().map(Area::width);
             widths.sum()
         });
         let columns: Vec<usize> = columns.collect();
@@ -323,76 +340,92 @@ impl Changes {
         let stride = 4 * self.width as usize;
         let rows = frame.pixels.chunks_mut(BAND * stride);
         let bands = rows.zip(lists.iter().zip(&self.bands)).enumerate();
-        let bands = bands.filter(|(_, (_, (_, columns)))| !columns.is_empty());
+        let bands = bands.filter(|(_, (_, (_, parts)))| !parts.is_empty());
         let mut buffers = vec![Vec::new(); threads];
         share(
             bands,
             &mut buffers,
-            |(i, (pixels, (layers, columns))), row| {
-                paint_band(pixels, stride, i * BAND, layers, columns, is_blank, row);
+            |(i, (pixels, (layers, parts))), buffer| {
+                let mut band = Band {
+                    pixels,
+                    stride,
+                    top: (i * BAND) as i32,
+                };
+                for part in parts {
+                    band.paint(part, layers, is_blank, buffer);
+                }
             },
         );
         self.clear();
     }
 }
 
-/// Paints some columns of a band.
-fn paint_band(
-    pixels: &mut [u8],
+/// Some rows of a picture.
+struct Band<'a> {
+    pixels: &'a mut [u8],
+    /// The number of bytes in a row.
     stride: usize,
-    top: usize,
-    layers: &[&Layer],
-    columns: &[(i32, i32)],
-    is_blank: bool,
-    row: &mut Vec<u8>,
-) {
-    if !is_blank {
-        for pixels in pixels.chunks_exact_mut(stride) {
-            for &(x0, x1) in columns {
-                pixels[4 * x0 as usize..4 * x1 as usize].fill(0);
-            }
+    /// The number of the first row.
+    top: i32,
+}
+
+impl Band<'_> {
+    /// Everything from the first pixel of an area on.
+    fn from(&mut self, area: &Area) -> &mut [u8] {
+        let start = (area.y0 - self.top) as usize * self.stride;
+        &mut self.pixels[start + 4 * area.x0 as usize..]
+    }
+
+    fn clear(&mut self, part: &Area) {
+        let (stride, width) = (self.stride, 4 * part.width());
+        for row in self.from(part).chunks_mut(stride).take(part.height()) {
+            row[..width].fill(0);
         }
     }
-    let top = top as i32;
-    let bottom = top + (pixels.len() / stride) as i32;
-    for layer in layers {
-        for &(x0, x1) in columns {
-            let (x0, x1) = (x0.max(layer.area.x0), x1.min(layer.area.x1));
-            if x0 >= x1 {
-                continue;
+
+    fn paint(&mut self, part: &Area, layers: &[&Layer], is_blank: bool, buffer: &mut Vec<u8>) {
+        let stride = self.stride;
+        let layers = layers
+            .iter()
+            .map(|layer| (layer, part.intersect(&layer.area)));
+        let mut layers = layers.filter(|(_, area)| !area.is_empty());
+        if !is_blank {
+            // Where the first layer is, nothing has to be cleared before.
+            let first = layers.next();
+            let hole = first.map_or(Area::default(), |(_, area)| area);
+            for rest in without(*part, hole) {
+                if !rest.is_empty() {
+                    self.clear(&rest);
+                }
             }
-            for y in layer.area.y0.max(top)..layer.area.y1.min(bottom) {
-                let start = (y - top) as usize * stride;
-                let pixels = &mut pixels[start..start + stride];
-                layer.paint(
-                    &mut pixels[4 * x0 as usize..4 * x1 as usize],
-                    y,
-                    (x0, x1),
-                    row,
-                );
+            if let Some((layer, area)) = first {
+                layer.paint::<true>(self.from(&area), stride, &area, buffer);
             }
+        }
+        for (layer, area) in layers {
+            layer.paint::<false>(self.from(&area), stride, &area, buffer);
         }
     }
 }
 
-/// Puts columns in order, and joins those that touch.
-fn join(columns: &mut Vec<(i32, i32)>) {
-    if columns.len() < 2 {
+/// Puts the parts of a band in order, and joins those that touch.
+fn join(parts: &mut Vec<Area>) {
+    if parts.len() < 2 {
         return;
     }
-    columns.sort_unstable();
+    parts.sort_unstable_by_key(|part| part.x0);
     let mut count = 1;
-    for i in 1..columns.len() {
-        let next = columns[i];
-        let last = &mut columns[count - 1];
-        if next.0 <= last.1 {
-            last.1 = last.1.max(next.1);
+    for i in 1..parts.len() {
+        let next = parts[i];
+        let last = &mut parts[count - 1];
+        if next.x0 <= last.x1 {
+            *last = last.union(&next);
         } else {
-            columns[count] = next;
+            parts[count] = next;
             count += 1;
         }
     }
-    columns.truncate(count);
+    parts.truncate(count);
 }
 
 /// The parts of an area around a hole: above, below, on the left and on the

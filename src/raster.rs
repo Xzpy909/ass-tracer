@@ -211,6 +211,15 @@ impl Mask {
         &self.data[column(x0)..column(x1)]
     }
 
+    /// The coverage of each row in a part of the mask.
+    pub(crate) fn rows(&self, part: Area) -> impl Iterator<Item = &[u8]> {
+        let (whole, width) = (self.area.width(), part.width());
+        let above = (part.y0 - self.area.y0) as usize * whole;
+        let start = above + (part.x0 - self.area.x0) as usize;
+        let rows = self.data[start..].chunks(whole);
+        rows.take(part.height()).map(move |row| &row[..width])
+    }
+
     pub(crate) fn row_mut(&mut self, y: i32, x0: i32, x1: i32) -> &mut [u8] {
         let start = (y - self.area.y0) as usize * self.area.width();
         let column = |x: i32| start + (x - self.area.x0) as usize;

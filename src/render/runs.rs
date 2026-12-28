@@ -36,6 +36,8 @@ pub(super) struct Run {
     /// The pixels that it can touch before it is made soft, wherever in a
     /// pixel it starts.
     area: Area,
+    /// How far it reaches beyond its area because it is soft.
+    softness: (i32, i32),
     /// Whether outlines are so wide that it is faster to draw those of all
     /// letters at once.
     is_crowded: bool,
@@ -211,6 +213,9 @@ impl Run {
 
     /// Finds out how large it is, which has to be done first.
     pub(super) fn measure(&mut self) {
+        let edges = self.effects.edge_blur.min(5) as i32;
+        let blur = self.effects.blur;
+        self.softness = (blur::reach(blur.x) + edges, blur::reach(blur.y) + edges);
         let mut together = 0usize;
         let letters = self.letters.iter_mut().map(|letter| {
             letter.area = letter.pen.area(&letter.shape, true);
@@ -233,19 +238,10 @@ impl Run {
         }
     }
 
-    /// How far it reaches beyond its area because it is soft.
-    fn softness(&self) -> (i32, i32) {
-        let edges = self.effects.edge_blur.min(5) as i32;
-        (
-            blur::reach(self.effects.blur.x) + edges,
-            blur::reach(self.effects.blur.y) + edges,
-        )
-    }
-
     /// The part of the run that has to be made, so that everything is right
     /// inside of some limits. There may be nothing at all.
     pub(super) fn window(&self, limits: Area, whole: usize) -> Option<Option<Area>> {
-        let (x, y) = self.softness();
+        let (x, y) = self.softness;
         // What is just outside can have a shadow inside.
         let (shadow, _) = split(self.effects.shadow);
         let around = limits
@@ -267,7 +263,7 @@ impl Run {
             made.used = now;
             return Arc::clone(&made.layers);
         }
-        let (x, y) = self.softness();
+        let (x, y) = self.softness;
         let size = view.window.unwrap_or(self.area).grown(x, y).size();
         let limit = (MEMORY / (2 * size + 1)).clamp(1, (STEPS * STEPS) as usize);
         if made.len() >= limit {
@@ -321,7 +317,7 @@ impl Run {
     /// About how many nanoseconds it takes to make the masks from those of
     /// the letters.
     pub(super) fn effort(&self, view: View) -> usize {
-        let (x, y) = self.softness();
+        let (x, y) = self.softness;
         let size = view.window.unwrap_or(self.area).grown(x, y).size();
         let is_soft = self.effects.blur != Point::default() || self.effects.edge_blur > 0;
         let outlines = if self.is_crowded { 2 * size } else { 0 };

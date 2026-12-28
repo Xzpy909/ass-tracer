@@ -9,6 +9,10 @@ publish = false
 
 [dependencies]
 
+[[bench]]
+name = "speed"
+harness = false
+
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"

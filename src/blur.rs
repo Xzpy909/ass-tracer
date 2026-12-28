@@ -18,10 +18,33 @@ const PAD: usize = 16;
 
 /// How far a blur with this standard deviation reaches.
 pub(crate) fn reach(sigma: f64) -> i32 {
-    if sigma > 0.0 {
-        (3.0 * sigma).ceil() as i32 + 3
-    } else {
+    match plan(sigma) {
+        (0, _) => neighbours(sigma),
+        _ => (3.0 * sigma).ceil() as i32 + 3,
+    }
+}
+
+/// How often to halve the size, and the blur that is left for the smallest
+/// copy.
+fn plan(sigma: f64) -> (u32, f64) {
+    let rest = |halvings: u32| {
+        // Halving and doubling adds this much to the variance.
+        let square = f64::from(4u32.pow(halvings));
+        let variance = (sigma * sigma - 0.5 * (square - 1.0)) / square;
+        variance.max(0.0).sqrt()
+    };
+    let halvings = (1..=10).take_while(|n| rest(*n) >= LEAST).count() as u32;
+    (halvings, rest(halvings))
+}
+
+/// How many pixels on each side count without a smaller copy.
+fn neighbours(sigma: f64) -> i32 {
+    if is_nothing(sigma) {
         0
+    } else if sigma < 0.5 {
+        2
+    } else {
+        (2.9 * sigma - 0.5).ceil() as i32
     }
 }
 
@@ -96,14 +119,8 @@ struct Axis {
 
 impl Axis {
     fn new(sigma: f64) -> Self {
-        // Halving and doubling adds this much to the variance.
-        let extra = |halvings: u32| 0.5 * (f64::from(4u32.pow(halvings)) - 1.0);
-        let rest = |halvings: u32| {
-            let variance = (sigma * sigma - extra(halvings)) / f64::from(4u32.pow(halvings));
-            variance.max(0.0).sqrt()
-        };
-        let halvings = (1..=10).take_while(|n| rest(*n) >= LEAST).count() as u32;
-        let kernel = kernel(rest(halvings) as f32);
+        let (halvings, rest) = plan(sigma);
+        let kernel = kernel(rest);
         let weight = |(i, v): (usize, &f32)| {
             let part = if i == 0 { 0.5 } else { 1.0 };
             (v * part * 65536.0 + 0.5) as u16
@@ -426,24 +443,22 @@ fn soften(mask: &mut Mask, columns: usize) {
 }
 
 /// The weights of a pixel and its neighbours on one side.
-fn kernel(sigma: f32) -> Vec<f32> {
-    if sigma < 0.03 {
+fn kernel(sigma: f64) -> Vec<f32> {
+    let weight = |x: f64| (-x * x / (2.0 * sigma * sigma)).exp() as f32;
+    // The average over the width of a pixel matters for narrow curves.
+    let average = |x: f64| -> f32 {
+        let parts = (0..8).map(|k| (f64::from(k) - 3.5) / 8.0);
+        parts.map(|part| weight(x + part)).sum()
+    };
+    let count = neighbours(sigma);
+    if count == 0 {
         return vec![1.0];
     }
-    let weight = |i: i32| {
-        // The average over the width of a pixel matters for narrow curves.
-        let part = |k: i32| {
-            let x = i as f32 + (k as f32 - 3.5) / 8.0;
-            (-x * x / (2.0 * sigma * sigma)).exp()
-        };
-        (0..8).map(part).sum::<f32>()
-    };
+    let distances = (0..=count).map(f64::from);
     let mut kernel: Vec<f32> = if sigma < 0.5 {
-        (0..=2).map(weight).collect()
+        distances.map(average).collect()
     } else {
-        (0..=(2.9 * sigma - 0.5).ceil() as i32)
-            .map(|i| (-(i * i) as f32 / (2.0 * sigma * sigma)).exp())
-            .collect()
+        distances.map(weight).collect()
     };
     let sum = kernel[0] + 2.0 * kernel[1..].iter().sum::<f32>();
     kernel.iter_mut().for_each(|v| *v /= sum);
