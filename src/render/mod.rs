@@ -294,6 +294,10 @@ impl Renderer {
     /// to front, for those who paint it themselves. A graphics card does that
     /// best: most masks stay the same from one call to the next, even if
     /// something moves or changes its colour.
+    ///
+    /// The letters of a line are in one layer if they have the same look, and
+    /// so are their outlines and their shadows. Long lines that stand at an
+    /// angle can come in several pieces.
     pub fn layers(&mut self, script: &Script, time: i64) -> Vec<Layer> {
         self.prepare(script, time);
         self.leave_picture();
@@ -371,10 +375,11 @@ impl Renderer {
         for kept in &mut self.kept {
             kept.prepare(&mut shared, &mut jobs);
         }
-        make(jobs, self.threads, &mut self.tools);
+        make(jobs, self.threads, &mut self.tools, shared.store);
         for kept in &mut self.kept {
             if kept.draw(&shared, time, &mut self.tools[0]) {
                 self.changes.compare(&kept.old_layers, &kept.layers);
+                kept.old_layers.clear();
             }
         }
         self.has_changed |= !self.changes.is_empty();
@@ -463,7 +468,7 @@ impl Renderer {
 }
 
 /// Makes masks, several at the same time if that is worth it.
-fn make(mut jobs: Vec<Job>, limit: usize, tools: &mut Vec<Tools>) {
+fn make(mut jobs: Vec<Job>, limit: usize, tools: &mut Vec<Tools>, store: &Store) {
     let mut letters = Vec::new();
     let mut threads = 1;
     if limit > 1 && !jobs.is_empty() {
@@ -479,7 +484,7 @@ fn make(mut jobs: Vec<Job>, limit: usize, tools: &mut Vec<Tools>) {
         threads = threads::useful(effort, limit);
     }
     if tools.len() < threads {
-        tools.resize_with(threads, Tools::default);
+        tools.resize_with(threads, || Tools::new(&store.pool));
     }
     let tools = &mut tools[..threads];
     if threads > 1 {

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use super::event::Drawing;
 use super::project::{Local, Projection};
+use crate::buffer::Pool;
 use crate::drawing::Point;
 use crate::font::{Font, Outline};
 use crate::path::{Bounds, Path, Polygons, offset};
@@ -21,8 +22,11 @@ pub(super) const STEPS: i32 = 8;
 /// takes longer.
 const MAX_ZOOM: f64 = 32.0;
 
+/// The size in pixels at which the direction of lines is looked at.
+const SAMPLE: f64 = 128.0;
+
 /// Nothing can be drawn outside of this.
-const ENDLESS: Area = Area {
+pub(super) const ENDLESS: Area = Area {
     x0: i32::MIN / 4,
     y0: i32::MIN / 4,
     x1: i32::MAX / 4,
@@ -84,6 +88,14 @@ pub(super) struct Tools {
     pub(super) turned: Polygons,
     pub(super) sides: [Polygons; 2],
     pub(super) around: [Polygons; 2],
+}
+
+impl Tools {
+    pub(super) fn new(pool: &Arc<Pool>) -> Self {
+        let mut tools = Self::default();
+        tools.canvas.pool = Arc::clone(pool);
+        tools
+    }
 }
 
 /// The bits of numbers, where both zeros are the same.
@@ -319,10 +331,42 @@ impl Pen {
             x: f64::from(x) / f64::from(STEPS),
             y: f64::from(y) / f64::from(STEPS),
         };
+        let is_simple = window.is_none() && self.manner.bolder == Point::default();
+        let known = (!is_simple).then(|| self.direction(shape, tools)).flatten();
         self.with_path(shape, |path, bounds| {
             let work = bounds.and_then(|bounds| Work::new(&self.manner, bounds, at, window));
-            let masks = work.map(|work| work.draw(path, with_outline, tools));
+            let masks = work.map(|work| work.draw(path, known, with_outline, tools));
             masks.unwrap_or_default()
+        })
+    }
+
+    /// Whether lines go around a glyph like the hands of a clock, before it is
+    /// turned. Drawing it tells the same, but this is kept for all sizes.
+    fn direction(&self, shape: &Shape, tools: &mut Tools) -> Option<bool> {
+        let (Shape::Glyph(id), Some((_, font))) = (shape, &self.manner.font) else {
+            return None;
+        };
+        let outline = font.outline(*id);
+        *outline.clockwise.get_or_init(|| {
+            let bounds = outline.bounds(false)?;
+            let size = (bounds.max.x - bounds.min.x).max(bounds.max.y - bounds.min.y);
+            if size <= 0.0 {
+                return None;
+            }
+            let scale = SAMPLE / size;
+            let place = |p: Point| Point {
+                x: p.x * scale,
+                y: -p.y * scale,
+            };
+            let polygons = &mut tools.polygons;
+            polygons.clear();
+            outline.path.flatten(polygons, place);
+            let area = Area::around(polygons.bounds()?);
+            let shapes = [(&*polygons, false)];
+            let (_, turns) = tools
+                .canvas
+                .fill(area, &shapes, Point::default(), polygons.len());
+            (turns.clockwise != turns.counterclockwise).then_some(turns.clockwise)
         })
     }
 
@@ -428,15 +472,31 @@ impl<'a> Work<'a> {
         }
     }
 
-    fn draw(&self, path: &Path, with_outline: bool, tools: &mut Tools) -> Masks {
+    /// Draws the letter. Its direction before it is turned may be known.
+    fn draw(
+        &self,
+        path: &Path,
+        direction: Option<bool>,
+        with_outline: bool,
+        tools: &mut Tools,
+    ) -> Masks {
         let manner = self.manner;
+        let mut clockwise = direction
+            .zip(self.mirrored)
+            .map(|(clockwise, mirrored)| clockwise != mirrored);
         let mut polygons = std::mem::take(&mut tools.polygons);
         self.flatten(path, &mut polygons);
         let zero = Point::default();
-        let (mut fill, turns) = self.fill(&[(&polygons, false)], zero, polygons.len(), tools);
-        // Parts outside of the window could go around the other way.
-        let is_known = self.window.is_none() && turns.clockwise != turns.counterclockwise;
-        let clockwise = is_known.then_some(turns.clockwise);
+        let mut fill = Mask::default();
+        if manner.bolder == zero || clockwise.is_none() {
+            let shapes = [(&polygons, false)];
+            let (mask, turns) = self.fill(&shapes, zero, polygons.len(), tools);
+            fill = mask;
+            // Parts outside of the window could go around the other way.
+            if self.window.is_none() && turns.clockwise != turns.counterclockwise {
+                clockwise = Some(turns.clockwise);
+            }
+        }
         let mut sides = std::mem::take(&mut tools.sides);
         if manner.bolder != zero {
             let bolder = manner.bolder;
@@ -470,10 +530,8 @@ impl<'a> Work<'a> {
         if let Some(window) = self.window {
             area = area.intersect(&window);
         }
-        let mut mask = Mask::new(area);
         if self.turned.is_none() {
-            let turns = tools.canvas.fill(&mut mask, shapes, self.at, depth);
-            return (mask, turns);
+            return tools.canvas.fill(area, shapes, self.at, depth);
         }
         // In the same mask, one can be taken away from the other only if both
         // are filled together.
@@ -488,9 +546,9 @@ impl<'a> Work<'a> {
             .zip(shapes)
             .map(|(turned, (_, away))| (turned, *away));
         let pairs: Vec<(&Polygons, bool)> = pairs.collect();
-        let turns = tools.canvas.fill(&mut mask, &pairs, self.at, depth);
+        let result = tools.canvas.fill(area, &pairs, self.at, depth);
         std::mem::swap(&mut turned[0], &mut tools.turned);
-        (mask, turns)
+        result
     }
 
     /// Fills a shape that has grown to every side.

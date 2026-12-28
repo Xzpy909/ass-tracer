@@ -173,6 +173,26 @@ fn painting_layers() {
 }
 
 #[test]
+fn slow_changes() {
+    // Everything grows and turns so little that nothing visible changes for a
+    // while.
+    let tags = r"{\pos(100,50)\u1\be1\t(\fscx101\fscy101\bord1.1\blur1.1\frz1\frx1)}";
+    for style in ["1,1,1,2,10,10,10", "3,1,0,2,10,10,10"] {
+        let script = script(style, &[&format!("{tags}ab")]);
+        let mut renderer = renderer();
+        let mut pictures = 1;
+        renderer.update(&script, 20);
+        for time in (40..10_000).step_by(40) {
+            if renderer.update(&script, time).is_some() {
+                pictures += 1;
+            }
+        }
+        assert!((5..80).contains(&pictures), "{pictures}");
+        assert!(*renderer.picture() == fresh(&script, 9999));
+    }
+}
+
+#[test]
 fn another_size() {
     let script = script("1,1,1,2,10,10,10", &MOVING);
     let mut renderer = renderer();

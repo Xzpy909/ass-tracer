@@ -6,9 +6,10 @@
 //! inside if the lines around it do not cancel out.
 
 use std::cmp::Ordering;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
 
+use crate::buffer::{Buffer, Pool};
 use crate::drawing::Point;
 use crate::path::{Bounds, Polygons};
 
@@ -133,7 +134,7 @@ impl Area {
 pub(crate) struct Mask {
     /// Its width is a multiple of [`BLOCK`].
     pub(crate) area: Area,
-    pub(crate) data: Vec<u8>,
+    pub(crate) data: Buffer<u8>,
     number: Number,
 }
 
@@ -156,14 +157,14 @@ impl PartialEq for Number {
 
 impl Mask {
     /// A mask that covers nothing yet. It can be wider than the area.
-    pub(crate) fn new(area: Area) -> Self {
+    pub(crate) fn new(area: Area, pool: Option<&Arc<Pool>>) -> Self {
         let area = area.whole_blocks();
-        Self::with_data(area, vec![0; area.size()])
+        Self::with_data(area, Buffer::zeros(area.size(), pool))
     }
 
     /// A mask with one number for each pixel of an area, whose width is a
     /// multiple of [`BLOCK`].
-    pub(crate) fn with_data(area: Area, data: Vec<u8>) -> Self {
+    pub(crate) fn with_data(area: Area, data: Buffer<u8>) -> Self {
         Self {
             area,
             data,
@@ -265,11 +266,12 @@ impl Mask {
 
     /// Moves the mask to the right and down by less than a pixel, in 1/64.
     pub(crate) fn shifted(&self, right: u16, down: u16) -> Self {
-        let mut result = Self::new(Area {
+        let area = Area {
             x1: self.area.x1 + i32::from(right > 0),
             y1: self.area.y1 + i32::from(down > 0),
             ..self.area
-        });
+        };
+        let mut result = Self::new(area, self.data.pool());
         let (from, to) = (self.area.width(), result.area.width());
         if from == 0 {
             return result;
@@ -316,29 +318,35 @@ struct Dot {
 pub(crate) struct Canvas {
     small: Cells<i16>,
     large: Cells<i32>,
+    /// Where the memory of the masks is from.
+    pub(crate) pool: Arc<Pool>,
 }
 
 impl Canvas {
     /// Covers everything that is inside of some shapes. Those with the flag
     /// are taken away from the others. `depth` is how many of their parts may
-    /// lie on top of each other. What the mask covers already is added.
+    /// lie on top of each other. The mask can be wider than the area.
     ///
-    /// Returns which way the lines go around what is inside.
+    /// Returns which way the lines go around what is inside as well.
     pub(crate) fn fill(
         &mut self,
-        mask: &mut Mask,
+        area: Area,
         shapes: &[(&Polygons, bool)],
         offset: Point,
         depth: usize,
-    ) -> Turns {
-        if mask.is_empty() {
-            return Turns::default();
+    ) -> (Mask, Turns) {
+        let area = area.whole_blocks();
+        if area.is_empty() {
+            return Default::default();
         }
-        if depth > DEEP {
-            self.large.fill(mask, shapes, offset)
+        let data = Buffer::new(area.size(), Some(&self.pool));
+        let mut mask = Mask::with_data(area, data);
+        let turns = if depth > DEEP {
+            self.large.fill(&mut mask, shapes, offset)
         } else {
-            self.small.fill(mask, shapes, offset)
-        }
+            self.small.fill(&mut mask, shapes, offset)
+        };
+        (mask, turns)
     }
 }
 
@@ -413,6 +421,7 @@ struct Cells<T> {
     width: usize,
     height: usize,
     sums: Vec<T>,
+    row: Vec<u8>,
     dots: Vec<Dot>,
     /// How many more lines touch each row than the one above. This is empty
     /// for small areas.
@@ -420,6 +429,7 @@ struct Cells<T> {
 }
 
 impl<T: Cell> Cells<T> {
+    /// The mask still has no data.
     fn fill(&mut self, mask: &mut Mask, shapes: &[(&Polygons, bool)], offset: Point) -> Turns {
         (self.width, self.height) = (mask.area.width(), mask.area.height());
         let size = self.width * (self.height + 2);
@@ -441,7 +451,7 @@ impl<T: Cell> Cells<T> {
             }
         }
         self.dots = dots;
-        self.finish(mask)
+        self.finish(&mut mask.data)
     }
 
     fn polygon(&mut self, polygon: &[Point], origin: Point, negative: bool, dots: &mut Vec<Dot>) {
@@ -628,35 +638,35 @@ impl<T: Cell> Cells<T> {
     }
 
     /// Adds everything up and starts again from zero.
-    fn finish(&mut self, mask: &mut Mask) -> Turns {
+    fn finish(&mut self, result: &mut Buffer<u8>) -> Turns {
         let width = self.width;
         let size = width * self.height;
         self.sums.clear();
         self.sums.resize(width, T::default());
-        let is_new = !self.touched.is_empty() && mask.data.iter().all(|v| *v == 0);
+        self.row.resize(width, 0);
         let mut lines = 0;
         let mut lowest = [T::default(); BLOCK];
         let mut highest = [T::default(); BLOCK];
         for (y, cells) in self.data[..size].chunks_exact_mut(width).enumerate() {
-            if is_new {
-                lines += self.touched[y];
+            if let Some(change) = self.touched.get(y) {
+                lines += change;
                 if lines == 0 && y > 0 {
                     // It is the same as the one above.
-                    mask.data.copy_within((y - 1) * width..y * width, y * width);
+                    result.repeat(width);
                     continue;
                 }
             }
-            let out = &mut mask.data[y * width..(y + 1) * width];
             let cells = cells.as_chunks_mut::<BLOCK>().0.iter_mut();
             let sums = self.sums.as_chunks_mut::<BLOCK>().0;
-            let out = out.as_chunks_mut::<BLOCK>().0;
-            for ((cells, sums), out) in cells.zip(sums).zip(out) {
+            let row = self.row.as_chunks_mut::<BLOCK>().0;
+            for ((cells, sums), out) in cells.zip(sums).zip(row) {
                 *sums = std::array::from_fn(|i| sums[i].sum(cells[i]));
                 *cells = [T::default(); BLOCK];
                 lowest = std::array::from_fn(|i| lowest[i].min(sums[i]));
                 highest = std::array::from_fn(|i| highest[i].max(sums[i]));
-                *out = std::array::from_fn(|i| out[i].saturating_add(sums[i].coverage()));
+                *out = std::array::from_fn(|i| sums[i].coverage());
             }
+            result.extend(&self.row);
         }
         self.data[size..size + 2 * width].fill(T::default());
         Turns {
@@ -694,13 +704,12 @@ mod tests {
     }
 
     fn fill(shapes: &[(&Polygons, bool)], limits: Area) -> Mask {
-        let mut mask = Mask::new(limits);
-        Canvas::default().fill(&mut mask, shapes, Point::default(), 1);
+        let mut canvas = Canvas::default();
+        let result = canvas.fill(limits, shapes, Point::default(), 1);
         // With larger numbers it has to be the same.
-        let mut other = Mask::new(limits);
-        Canvas::default().fill(&mut other, shapes, Point::default(), 1000);
-        assert_eq!(mask, other);
-        mask
+        let other = canvas.fill(limits, shapes, Point::default(), 1000);
+        assert_eq!(result, other);
+        result.0
     }
 
     fn total(mask: &Mask) -> f64 {
@@ -805,7 +814,7 @@ mod tests {
             let sides = 4.0 * (10.0 * 4.0) - 4.0 * 4.0;
             let expected = sides + std::f64::consts::PI * 4.0;
             assert!((total(&mask) - expected).abs() < 0.5, "{}", total(&mask));
-            Canvas::default().fill(&mut mask, &[(&square, false)], Point::default(), 1);
+            mask.add(&fill(&[(&square, false)], LIMITS), (0, 0));
             let expected = 100.0 + 80.0 + std::f64::consts::PI * 4.0;
             assert!((total(&mask) - expected).abs() < 0.5);
         }
@@ -828,7 +837,7 @@ mod tests {
         assert_eq!(moved.row(4, 2, 6), [32, 64, 32, 0]);
         assert!((total(&moved) - 4.0).abs() < 0.05);
         // A copy that is only partly inside.
-        let mut other = Mask::new(LIMITS);
+        let mut other = Mask::new(LIMITS, None);
         other.add(&mask, (-3, 17));
         assert_eq!(total(&other), 1.0);
         assert_eq!(other.row(19, 0, 2), [255, 0]);

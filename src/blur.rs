@@ -4,6 +4,9 @@
 //! copy, where few neighbours have to be looked at. Making the copy and making
 //! it large again blur a little by themselves, which counts as well.
 
+use std::sync::Arc;
+
+use crate::buffer::{Buffer, Number, Pool};
 use crate::raster::{Area, BLOCK, Mask};
 
 /// More passes than this take long and make no visible difference.
@@ -84,22 +87,23 @@ pub(crate) fn gaussian(mask: &Mask, sigma_x: f64, sigma_y: f64) -> Mask {
         let width = (width >> across).next_multiple_of(BLOCK);
         (width, area.height() >> down)
     };
+    let pool = mask.data.pool();
     let data = if halvings == 0 {
-        filter(&source, size(0), &x, &y)
+        filter(&source, size(0), &x, &y, pool)
     } else {
-        let mut data = halve_mask(&source, size(1), halved(0));
+        let mut data = halve_mask(&source, size(1), halved(0), pool);
         for level in 1..halvings {
             let from = Plane::whole(&data, size(level).0);
-            data = halve(&from, size(level + 1), halved(level));
+            data = halve(&from, size(level + 1), halved(level), pool);
         }
         let from = Plane::whole(&data, size(halvings).0);
-        data = filter(&from, size(halvings), &x, &y);
+        data = filter(&from, size(halvings), &x, &y, pool);
         for level in (1..halvings).rev() {
             let from = Plane::whole(&data, size(level + 1).0);
-            data = double(&from, size(level), halved(level));
+            data = double(&from, size(level), halved(level), pool);
         }
         let from = Plane::whole(&data, size(1).0);
-        double(&from, size(0), halved(0))
+        double(&from, size(0), halved(0), pool)
     };
     let area = Area {
         x1: area.x0 + width as i32,
@@ -161,7 +165,7 @@ impl<'a, T> Plane<'a, T> {
 /// A number that a filter reads or writes. In between, there are six more bits
 /// than in a mask. That leaves enough room for sums in 16 bits, which the
 /// compiler can do for many pixels at once.
-trait Sample: Copy + Default {
+trait Sample: Number {
     fn wide(self) -> u16;
 
     /// The average of four neighbours with the weights 1, 3, 3 and 1. The
@@ -202,23 +206,36 @@ impl Sample for u16 {
     }
 }
 
+/// Where memory is from.
+type Source<'a> = Option<&'a Arc<Pool>>;
+
 /// Makes the grid of a mask half as wide, half as high, or both.
-fn halve_mask(from: &Plane<u8>, size: (usize, usize), (across, down): (bool, bool)) -> Vec<u16> {
-    let rows = halve_rows(from, size.0, across, |v| v.wide() >> 3);
+fn halve_mask(
+    from: &Plane<u8>,
+    size: (usize, usize),
+    (across, down): (bool, bool),
+    pool: Source,
+) -> Buffer<u16> {
+    let rows = halve_rows(from, size.0, across, |v| v.wide() >> 3, pool);
     let rows = Plane {
         top: from.top,
         ..Plane::whole(&rows, size.0)
     };
     // With all these bits, nothing has to be rounded.
     let sum = |[a, b, c, d]: [u16; 4]| a + 3 * (b + c) + d;
-    halve_columns(&rows, size, down, sum, |v| v << 3)
+    halve_columns(&rows, size, down, sum, |v| v << 3, pool)
 }
 
 /// The same for a grid that is already smaller.
-fn halve(from: &Plane<u16>, size: (usize, usize), (across, down): (bool, bool)) -> Vec<u16> {
-    let rows = halve_rows(from, size.0, across, |v| v);
+fn halve(
+    from: &Plane<u16>,
+    size: (usize, usize),
+    (across, down): (bool, bool),
+    pool: Source,
+) -> Buffer<u16> {
+    let rows = halve_rows(from, size.0, across, |v| v, pool);
     let rows = Plane::whole(&rows, size.0);
-    halve_columns(&rows, size, down, Sample::average, |v| v)
+    halve_columns(&rows, size, down, Sample::average, |v| v, pool)
 }
 
 fn halve_rows<T: Sample>(
@@ -226,8 +243,9 @@ fn halve_rows<T: Sample>(
     width: usize,
     across: bool,
     same: impl Fn(T) -> u16,
-) -> Vec<u16> {
-    let mut data = vec![0; width * (from.data.len() / from.width)];
+    pool: Source,
+) -> Buffer<u16> {
+    let mut data = Buffer::zeros(width * (from.data.len() / from.width), pool);
     let mut padded = vec![T::default(); 2 * width.max(from.left + from.width) + 2 * PAD];
     let rows = from.data.chunks_exact(from.width);
     for (row, out) in rows.zip(data.chunks_exact_mut(width)) {
@@ -252,8 +270,9 @@ fn halve_columns(
     down: bool,
     average: impl Fn([u16; 4]) -> u16,
     same: impl Fn(u16) -> u16,
-) -> Vec<u16> {
-    let mut data = vec![0; width * height];
+    pool: Source,
+) -> Buffer<u16> {
+    let mut data = Buffer::zeros(width * height, pool);
     let zeros = vec![0; width];
     for (y, out) in data.chunks_exact_mut(width).enumerate() {
         if !down {
@@ -282,8 +301,9 @@ fn double<T: Sample>(
     from: &Plane<u16>,
     (width, height): (usize, usize),
     (across, down): (bool, bool),
-) -> Vec<T> {
-    let mut data = vec![T::default(); width * height];
+    pool: Source,
+) -> Buffer<T> {
+    let mut data = Buffer::zeros(width * height, pool);
     let mut padded = vec![0; from.width + 2 * PAD];
     let mut stretch = |y: usize, out: &mut [u16]| {
         let Some(row) = from.row(Some(y)) else {
@@ -334,9 +354,10 @@ fn filter<A: Sample, B: Sample>(
     (width, height): (usize, usize),
     x: &Axis,
     y: &Axis,
-) -> Vec<B> {
+    pool: Source,
+) -> Buffer<B> {
     // Only the rows that have something are looked at in the first step.
-    let mut across = vec![0; width * (from.data.len() / from.width)];
+    let mut across = Buffer::zeros(width * (from.data.len() / from.width), pool);
     let mut padded = vec![0; width + 2 * PAD];
     let rows = from.data.chunks_exact(from.width);
     for (row, out) in rows.zip(across.chunks_exact_mut(width)) {
@@ -352,7 +373,7 @@ fn filter<A: Sample, B: Sample>(
         top: from.top,
         ..Plane::whole(&across, width)
     };
-    let mut data = vec![B::default(); width * height];
+    let mut data = Buffer::zeros(width * height, pool);
     let zeros = vec![0; width];
     let mut sums = vec![0; width];
     for (row, out) in data.chunks_exact_mut(width).enumerate() {
@@ -393,16 +414,16 @@ pub(crate) fn edges(mask: &Mask, passes: u32) -> Mask {
         _ => 5,
     };
     let area = ink.grown(space, space);
-    let mut result = Mask::new(area);
+    let mut result = Mask::new(area, mask.data.pool());
     result.add(mask, (0, 0));
     if passes > 1 {
-        for v in &mut result.data {
+        for v in result.data.iter_mut() {
             *v = (*v / 2).div_ceil(2);
         }
         for _ in 1..passes {
             soften(&mut result, area.width());
         }
-        for v in &mut result.data {
+        for v in result.data.iter_mut() {
             *v = ((u32::from(*v) * 255 + 32) / 64) as u8;
         }
     }
@@ -470,12 +491,13 @@ mod tests {
     use super::*;
 
     fn block(size: i32) -> Mask {
-        let mut mask = Mask::new(Area {
+        let area = Area {
             x0: 0,
             y0: 0,
             x1: size,
             y1: size,
-        });
+        };
+        let mut mask = Mask::new(area, None);
         for y in 0..size {
             mask.row_mut(y, 0, size).fill(255);
         }

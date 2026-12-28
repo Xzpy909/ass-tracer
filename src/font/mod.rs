@@ -52,6 +52,10 @@ pub(crate) struct Outline {
     bounds: [Option<Bounds>; 2],
     /// How much wider this makes the glyph.
     wider: f64,
+    /// Whether lines go around it like the hands of a clock, seen with y
+    /// downwards. This is only known if they all go the same way, and somebody
+    /// else has to find it out.
+    pub(crate) clockwise: OnceLock<Option<bool>>,
 }
 
 impl Outline {
@@ -415,6 +419,7 @@ impl Font {
                 bounds: [path.bounds(), slanted.bounds()],
                 path,
                 wider,
+                clockwise: OnceLock::new(),
             })
         });
         Arc::clone(outline)

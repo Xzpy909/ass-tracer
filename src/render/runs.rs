@@ -4,9 +4,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use super::glyphs::{Later, Manner, Masks, Pen, STEPS, Shape, Tools, bits};
-use super::project::Local;
+use super::glyphs::{ENDLESS, Later, Manner, Masks, Pen, STEPS, Shape, Tools, bits};
+use super::project::{Local, PRECISION, rounded};
 use crate::blur;
+use crate::buffer::Pool;
 use crate::drawing::Point;
 use crate::path::{Bounds, Polygons, offset};
 use crate::raster::{Area, Mask};
@@ -24,6 +25,12 @@ const MEMORY: usize = 1 << 21;
 /// A shadow is moved in steps of this part of a pixel.
 const SHADOW_STEPS: f64 = 64.0;
 
+/// Runs with fewer pixels than this are not cut into pieces.
+const LARGE_RUN: usize = 1 << 16;
+
+/// How many pixels cost as much as having one more piece.
+const PIECE: usize = 1 << 12;
+
 /// Letters next to each other. All places count from the start of the first.
 #[derive(Debug, Default)]
 pub(super) struct Run {
@@ -36,6 +43,9 @@ pub(super) struct Run {
     /// The pixels that it can touch before it is made soft, wherever in a
     /// pixel it starts.
     area: Area,
+    /// Parts of the screen that are made one by one, because most of the area
+    /// is empty. Together they are everything.
+    pub(super) pieces: Vec<Area>,
     /// How far it reaches beyond its area because it is soft.
     softness: (i32, i32),
     /// Whether outlines are so wide that it is faster to draw those of all
@@ -137,6 +147,36 @@ pub(super) fn split_shadow(shadow: Point) -> ((i32, i32), (u16, u16)) {
 }
 
 impl Slab {
+    /// Leaves out what makes no difference, so that the steps of a slow
+    /// movement are often equal.
+    pub(super) fn rounded(self) -> Self {
+        let Self {
+            min,
+            max,
+            at,
+            local,
+        } = self;
+        let place = |p: Point| Point {
+            x: rounded(p.x, PRECISION),
+            y: rounded(p.y, PRECISION),
+        };
+        let Some(local) = local else {
+            return Self {
+                min: place(min.moved(at)),
+                max: place(max.moved(at)),
+                at: Point::default(),
+                local,
+            };
+        };
+        let (min, max) = (place(min), place(max));
+        Self {
+            min,
+            max,
+            at: place(at),
+            local: Some(local.rounded(Bounds { min, max }.reach())),
+        }
+    }
+
     /// The corners before it is turned, after it has grown to every side.
     fn corners(&self, by: Point) -> [Point; 4] {
         let (x0, x1) = (self.min.x - by.x, self.max.x + by.x);
@@ -253,27 +293,105 @@ impl Run {
                 letter.area = letter.pen.area(&letter.shape, false);
             }
         }
+        self.pieces = self.cut().unwrap_or_else(|| vec![ENDLESS]);
         self.most = self.whole_effort(View::default());
     }
 
+    /// Cuts a long line that stands at an angle into pieces that are less
+    /// empty, if that is worth it.
+    fn cut(&self) -> Option<Vec<Area>> {
+        let whole = self.area.size();
+        let is_simple = !self.is_crowded && self.lines.is_empty() && self.boxes.is_empty();
+        if whole < LARGE_RUN || !is_simple {
+            return None;
+        }
+        let areas = self.letters.iter().map(|letter| {
+            let (x, y) = (letter.x.div_euclid(STEPS), letter.y.div_euclid(STEPS));
+            letter.area.moved(x, y).with_room()
+        });
+        let areas: Vec<Area> = areas.collect();
+        let together = areas.iter().map(Area::size).fold(0, usize::saturating_add);
+        if together > whole / 2 {
+            return None;
+        }
+        // Across the direction in which the letters follow each other.
+        let ends = [self.letters.first()?, self.letters.last()?];
+        let [across, down] =
+            [ends.map(|end| end.x), ends.map(|end| end.y)].map(|[a, b]| a.abs_diff(b));
+        let (from, to) = if across > down {
+            (self.area.x0, self.area.x1)
+        } else {
+            (self.area.y0, self.area.y1)
+        };
+        let pieces = |count: i32| -> Vec<Area> {
+            let cut = |i: i32| from + ((to - from) as i64 * i64::from(i) / i64::from(count)) as i32;
+            let piece = |i: i32| {
+                let start = if i == 0 { None } else { Some(cut(i)) };
+                let end = if i + 1 == count {
+                    None
+                } else {
+                    Some(cut(i + 1))
+                };
+                if across > down {
+                    Area {
+                        x0: start.unwrap_or(ENDLESS.x0),
+                        x1: end.unwrap_or(ENDLESS.x1),
+                        ..ENDLESS
+                    }
+                } else {
+                    Area {
+                        y0: start.unwrap_or(ENDLESS.y0),
+                        y1: end.unwrap_or(ENDLESS.y1),
+                        ..ENDLESS
+                    }
+                }
+            };
+            (0..count).map(piece).collect()
+        };
+        let effort = |pieces: &Vec<Area>| {
+            let sizes = pieces.iter().map(|piece| {
+                let window = self.near(*piece);
+                let touched = areas.iter().map(|area| area.intersect(&window));
+                touched
+                    .fold(Area::default(), |all, area| all.union(&area))
+                    .size()
+                    + PIECE
+            });
+            sizes.sum::<usize>()
+        };
+        let choices = [2, 4, 8, 16].map(pieces);
+        let (effort, best) = choices
+            .into_iter()
+            .map(|pieces| (effort(&pieces), pieces))
+            .min_by_key(|(effort, _)| *effort)?;
+        (effort < whole / 2).then_some(best)
+    }
+
+    /// What has to be made of the run so that everything is right in an area.
+    fn near(&self, area: Area) -> Area {
+        let (x, y) = self.softness;
+        area.grown(x + 1, y + 1).intersect(&self.area)
+    }
+
     /// The part of the run that has to be made, so that everything is right
-    /// inside of some limits. There may be nothing at all.
+    /// inside of some limits and one of its pieces. There may be nothing.
     pub(super) fn window(
         &self,
         limits: Area,
+        piece: Area,
         shadow: Option<(i32, i32)>,
         whole: usize,
     ) -> Option<Option<Area>> {
-        let (x, y) = self.softness;
-        let near = |limits: Area| limits.grown(x + 1, y + 1).intersect(&self.area);
         // What is outside can have a shadow inside.
         let (right, down) = shadow.unwrap_or_default();
+        let near = |limits: Area| self.near(limits.intersect(&piece));
         let needed = near(limits).union(&near(limits.moved(-right, -down)));
         if needed.is_empty() {
             return None;
         }
-        let is_small = self.area.size() <= whole || needed == self.area;
-        Some((!is_small).then_some(needed))
+        let most = near(ENDLESS);
+        let window = if most.size() <= whole { most } else { needed };
+        Some((window != self.area).then_some(window))
     }
 
     /// The masks that are wanted. They still have to be made if nobody needed
@@ -447,10 +565,11 @@ impl Run {
             return part.masks.clone();
         }
         let window = view.window.unwrap_or(self.area);
+        let pool = Arc::clone(&tools.canvas.pool);
         let join = |parts: &[(&Mask, (i32, i32))], others: Area| {
             let areas = parts.iter().map(|(mask, (x, y))| mask.area.moved(*x, *y));
             let area = areas.fold(others, |all, area| all.union(&area));
-            let mut joined = Mask::new(area.intersect(&window));
+            let mut joined = Mask::new(area.intersect(&window), Some(&pool));
             for (mask, by) in parts {
                 joined.add(mask, *by);
             }
@@ -482,8 +601,7 @@ impl Run {
             (&self.boxes, Point::default())
         };
         let mut outline = if self.is_crowded {
-            let mut outline = Mask::new(window);
-            self.surround(&mut outline, &parts, view, tools);
+            let mut outline = self.surround(window, &parts, view, tools);
             outline.combine(&fill, (0, 0), u8::max);
             outline
         } else {
@@ -503,7 +621,7 @@ impl Run {
     }
 
     /// Draws the outlines of all letters at once.
-    fn surround(&self, mask: &mut Mask, parts: &[Part], view: View, tools: &mut Tools) {
+    fn surround(&self, window: Area, parts: &[Part], view: View, tools: &mut Tools) -> Mask {
         let mut around = std::mem::take(&mut tools.around);
         around.iter_mut().for_each(Polygons::clear);
         for letter in &self.letters {
@@ -523,8 +641,9 @@ impl Run {
         let shapes = [(&around[0], false), (&around[1], true)];
         let depth = around.iter().map(Polygons::lines).sum();
         let canvas = &mut tools.canvas;
-        canvas.fill(mask, &shapes, Point::default(), depth);
+        let (mask, _) = canvas.fill(window, &shapes, Point::default(), depth);
         tools.around = around;
+        mask
     }
 
     fn fill_slabs(
@@ -543,8 +662,12 @@ impl Run {
         for slab in slabs {
             slab.add_to(&mut polygons, border, tools);
         }
+        let bounds = polygons.bounds().map(|bounds| bounds.moved(step));
+        let area = bounds.map(Area::around).unwrap_or_default();
+        let area = area.intersect(&mask.area);
         let shapes = [(&polygons, false)];
-        tools.canvas.fill(mask, &shapes, step, polygons.len());
+        let (slabs, _) = tools.canvas.fill(area, &shapes, step, polygons.len());
+        mask.add(&slabs, (0, 0));
         tools.polygons = polygons;
     }
 }
@@ -621,6 +744,8 @@ pub(super) struct Store {
     now: u64,
     /// Whether anything was asked for since the last time it was tidied up.
     was_used: bool,
+    /// The memory of all masks.
+    pub(super) pool: Arc<Pool>,
 }
 
 #[derive(Debug)]
@@ -670,6 +795,7 @@ impl Store {
     pub(super) fn next(&mut self, limit: usize) {
         let now = self.now;
         self.now += 1;
+        self.pool.next();
         if !std::mem::take(&mut self.was_used) {
             return;
         }
@@ -680,5 +806,112 @@ impl Store {
         let bytes: usize = self.pens.values().map(|pen| pen.value.bytes()).sum();
         self.pens
             .retain(|_, pen| is_used(pen, now) || (bytes <= limit && now > pen.born + 1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::event::Drawing;
+    use super::*;
+    use crate::drawing::DrawCommand;
+    use crate::path::Path;
+
+    fn point(x: f64, y: f64) -> Point {
+        Point { x, y }
+    }
+
+    /// Blocks of 40 by 40 pixels, each with its own place.
+    fn blocks(store: &mut Store, effects: Effects, places: &[(i32, i32)]) -> Arc<Run> {
+        let corners = [(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)];
+        let corners = corners.map(|(x, y)| point(x, y));
+        let [first, rest @ ..] = corners;
+        let commands: Vec<DrawCommand> = [DrawCommand::Move(first)]
+            .into_iter()
+            .chain(rest.map(DrawCommand::Line))
+            .collect();
+        let path = Path::from_drawing(&commands);
+        let drawing = Arc::new(Drawing {
+            number: 1,
+            length: path.length(),
+            path,
+            bounds: Bounds::around(corners).unwrap(),
+        });
+        let pen = store.pen(Manner {
+            font: None,
+            scale: point(1.0, 1.0),
+            slant: 0.0,
+            lies_down: false,
+            bolder: Point::default(),
+            border: effects.border,
+            local: None,
+        });
+        let mut run = Run::new(effects);
+        run.letters.extend(places.iter().map(|(x, y)| Letter {
+            pen: Arc::clone(&pen),
+            shape: Shape::Drawing(Arc::clone(&drawing)),
+            x: x * STEPS + 3,
+            y: y * STEPS,
+            area: Area::default(),
+        }));
+        store.run(run)
+    }
+
+    #[test]
+    fn pieces_look_like_the_whole() {
+        let mut store = Store::default();
+        let mut tools = Tools::new(&store.pool);
+        let effects = Effects {
+            border: point(3.0, 3.0),
+            has_outline: true,
+            blur: point(1.5, 1.5),
+            edge_blur: 1,
+            shadow: (0, 0),
+        };
+        for (right, down) in [(41, 17), (17, 41), (-30, 30)] {
+            let places: Vec<(i32, i32)> = (0..24).map(|i| (right * i, down * i)).collect();
+            let run = blocks(&mut store, effects, &places);
+            let whole = run.make(View::default(), &mut tools);
+            assert!(run.pieces.len() > 2);
+            let mut size = 0;
+            for piece in &run.pieces {
+                let window = run.window(ENDLESS, *piece, None, usize::MAX).unwrap();
+                let view = View {
+                    window,
+                    ..View::default()
+                };
+                let layers = run.make(view, &mut tools);
+                let pairs = [
+                    (&layers.fill, &whole.fill),
+                    (&layers.outline, &whole.outline),
+                ];
+                for (part, whole) in pairs {
+                    let area = whole.area.intersect(piece);
+                    let inside = area.intersect(&part.area);
+                    assert!(part.rows(inside).eq(whole.rows(inside)));
+                    let sum = |rows: &mut dyn Iterator<Item = &[u8]>| -> u64 {
+                        rows.flatten().map(|v| u64::from(*v)).sum()
+                    };
+                    let all = sum(&mut whole.rows(area));
+                    assert!(all > 0);
+                    assert_eq!(sum(&mut part.rows(inside)), all);
+                }
+                size += layers.outline.area.size();
+            }
+            assert!(size < whole.outline.area.size() / 2);
+        }
+    }
+
+    #[test]
+    fn only_long_lines_at_an_angle_are_cut() {
+        let mut store = Store::default();
+        let effects = Effects::default();
+        let mut pieces = |(right, down): (i32, i32), count: i32| {
+            let places: Vec<(i32, i32)> = (0..count).map(|i| (right * i, down * i)).collect();
+            blocks(&mut store, effects, &places).pieces.len()
+        };
+        assert_eq!(pieces((41, 0), 100), 1);
+        assert_eq!(pieces((0, 41), 100), 1);
+        assert_eq!(pieces((41, 41), 5), 1);
+        assert!(pieces((41, 41), 20) > 1);
     }
 }

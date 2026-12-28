@@ -179,7 +179,7 @@ pub(crate) fn syllabic(c: char) -> Syllabic {
     in_ranges(&tables::SYLLABIC, c)
 }
 
-/// The [`sides`] of its letter on which a mark is.
+/// The [`sides()`] of its letter on which a mark is.
 pub(crate) fn sides(c: char) -> u8 {
     in_ranges(&tables::SIDES, c)
 }

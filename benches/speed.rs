@@ -172,6 +172,7 @@ fn scenes() -> Vec<(&'static str, String)> {
         );
         stripes += &event(&text);
     }
+    let title = "\\an5\\pos(960,540)\\fs500\\bord12\\t(\\fscx20\\fscy20\\frz400)";
     let clip = "\\an5\\pos(960,540)\\t(\\fscx120)\\fs140\
                 \\clip(m 300 300 b 800 100 1200 900 1600 500 l 1600 800 300 800)";
     let mut many = event(LINE);
@@ -221,6 +222,11 @@ fn scenes() -> Vec<(&'static str, String)> {
             "grow and turn",
             one("\\pos(960,540)\\t(\\fscx130\\fscy130\\frz20)"),
         ),
+        (
+            "slow growth",
+            one("\\an5\\pos(960,540)\\t(\\fscx102\\fscy102)"),
+        ),
+        ("whirling title", event(&format!("{{{title}}}Moonforge"))),
         ("blur", one("\\pos(960,540)\\blur0\\t(\\blur12)")),
         ("strong blur", one("\\pos(960,540)\\t(\\blur60)")),
         ("wide outline", one("\\pos(960,540)\\t(\\bord300)")),

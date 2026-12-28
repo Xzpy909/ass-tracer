@@ -11,6 +11,9 @@ const DISTANCE: f64 = 312.5;
 /// How much closer to the eye than the middle of its letter anything can get.
 const CLOSEST: f64 = 0.1;
 
+/// Nobody sees whether something is moved by half of this many pixels.
+pub(super) const PRECISION: f64 = 0.125;
+
 /// How text with a certain look is turned around a center.
 #[derive(Debug)]
 pub(super) struct Turn {
@@ -124,7 +127,34 @@ impl Turn {
     }
 }
 
+/// Leaves out the last digits of a number that only has to be exact up to a
+/// step.
+/// Simple numbers stay as they are, because it is rounded to a power of two.
+pub(super) fn rounded(value: f64, step: f64) -> f64 {
+    let power = f64::from_bits(step.to_bits() & 0x7ff << 52);
+    let rounded = (value / power).round() * power;
+    if rounded.is_finite() { rounded } else { value }
+}
+
 impl Local {
+    /// Leaves out what makes no difference for something that ends at this
+    /// distance from its start, in pixels. That way, the steps of a slow
+    /// movement are often equal.
+    pub(super) fn rounded(self, reach: f64) -> Self {
+        let step = PRECISION / reach.max(1.0);
+        let [x, y, depth] = self.rows;
+        let place = |[a, b, start]: [f64; 3]| {
+            let start = rounded(start, PRECISION);
+            [rounded(a, step), rounded(b, step), start]
+        };
+        let [a, b, start] = depth;
+        let flat = step / reach.max(1.0);
+        let depth = [rounded(a, flat), rounded(b, flat), rounded(start, step)];
+        Self {
+            rows: [place(x), place(y), depth],
+        }
+    }
+
     /// Gets ready to turn something that has these corners. What is behind the
     /// eye cannot be seen.
     pub(super) fn with_corners(&self, corners: [Point; 4]) -> Option<Projection> {
@@ -191,5 +221,25 @@ impl Projection {
             + x[2] * (y[0] * z[1] - y[1] * z[0]);
         let is_whole = self.corners.iter().all(|p| self.depth(*p) > self.closest);
         is_whole.then_some(turned < 0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simple_numbers_are_not_rounded() {
+        for value in [0.0, 1.0, -1.0, 0.5, 40.25, 1e9] {
+            for step in [0.125, 0.1, 0.003, 1e-5] {
+                assert_eq!(rounded(value, step), value);
+            }
+        }
+        for i in 0..1000 {
+            let (value, step) = (f64::from(i) * 0.317 - 100.0, f64::from(i + 1) * 0.0007);
+            assert!((rounded(value, step) - value).abs() <= step / 2.0);
+        }
+        assert_eq!(rounded(1e300, 1e-300), 1e300);
+        assert_eq!(rounded(0.0, 0.0), 0.0);
     }
 }

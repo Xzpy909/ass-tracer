@@ -8,7 +8,7 @@ use super::glyphs::{Later, Manner, Pen, STEPS, Shape, Tools, lines_effort};
 use super::layout::{Arrangement, Place};
 use super::overrides::StyleOverrides;
 use super::paint::{Layer, without};
-use super::project::{Local, Turn};
+use super::project::{Local, PRECISION, Turn, rounded};
 use super::runs::{Effects, Layers, Letter, MissingLetter, Run, Slab, Store, View, split_shadow};
 use super::scale::Scale;
 use super::text::{Shaped, has_same_glyphs};
@@ -109,8 +109,8 @@ struct KeptRun {
     /// Where it starts on the screen.
     start: Point,
     pixel: (i32, i32),
-    /// Its masks, if any of it is visible.
-    layers: Option<Later<Layers>>,
+    /// The masks of those of its pieces that are visible.
+    layers: Vec<(Area, Later<Layers>)>,
 }
 
 /// Masks of a run that somebody has to make.
@@ -308,19 +308,25 @@ impl Kept {
             // Whether it is visible depends on the clip, but not which part of
             // it is made, so that others can use it as well.
             let whole = (2 * shared.screen.size()).max(1 << 20);
-            let window = |limits: Area| kept.run.window(from_start(limits), kept.shadow, whole);
-            let is_visible = window(limits).is_some();
-            let window = window(shared.screen);
-            let view = window
-                .filter(|_| is_visible)
-                .map(|window| View { step, window });
-            let view = view.filter(|view| {
-                if self.is_heavy {
-                    effort = effort.saturating_add(kept.run.whole_effort(*view));
+            kept.layers.clear();
+            for piece in &kept.run.pieces {
+                let window = |limits: Area| {
+                    let limits = from_start(limits);
+                    kept.run.window(limits, *piece, kept.shadow, whole)
+                };
+                if window(limits).is_none() {
+                    continue;
                 }
-                effort <= shared.limit
-            });
-            kept.layers = view.map(|view| {
+                let Some(window) = window(shared.screen) else {
+                    continue;
+                };
+                let view = View { step, window };
+                if self.is_heavy {
+                    effort = effort.saturating_add(kept.run.whole_effort(view));
+                }
+                if effort > shared.limit {
+                    break;
+                }
                 let layers = kept.run.layers(view, now);
                 if layers.get().is_none() {
                     jobs.push(Job {
@@ -329,8 +335,8 @@ impl Kept {
                         layers: Arc::clone(&layers),
                     });
                 }
-                layers
-            });
+                kept.layers.push((*piece, layers));
+            }
         }
     }
 
@@ -408,13 +414,11 @@ impl Kept {
         let mut layers = std::mem::take(&mut self.layers);
         layers.clear();
         let fade = self.moment.fade;
-        let mut paint = |mask: &Arc<Mask>, at: (i32, i32), color: Color, columns: (i32, i32)| {
+        let mut paint = |mask: &Arc<Mask>, at: (i32, i32), limits: Area, color: Color| {
             let (color, opacity) = shared.faded(color, fade);
-            let own = mask.area.moved(at.0, at.1);
+            let own = mask.area.moved(at.0, at.1).intersect(&limits);
             for piece in pieces {
-                let mut area = own.intersect(piece);
-                area.x0 = area.x0.max(columns.0);
-                area.x1 = area.x1.min(columns.1);
+                let area = own.intersect(piece);
                 layers.push(Layer {
                     mask: Arc::clone(mask),
                     x: at.0,
@@ -427,26 +431,27 @@ impl Kept {
                 });
             }
         };
-        let everywhere = (i32::MIN, i32::MAX);
         let has_box = self.moment.event_box.is_some();
-        let runs: Vec<Drawn> = self
+        let pairs = self
             .runs
             .iter()
-            .filter_map(|kept| self.drawn(kept, time))
-            .collect();
+            .flat_map(|kept| kept.layers.iter().map(move |piece| (kept, piece)));
+        let runs = pairs.filter_map(|(kept, piece)| self.drawn(kept, piece, time));
+        let runs: Vec<Drawn> = runs.collect();
         // Within an event, all shadows are behind all outlines, and those are
         // behind all letters.
         for drawn in runs.iter().filter(|_| !has_box) {
             if let Some((mask, (right, down))) = drawn.shadow() {
                 let (x, y) = drawn.kept.pixel;
                 let color = drawn.format.color(Paint::Shadow);
-                paint(mask, (x + right, y + down), color, everywhere);
+                let limits = drawn.limits.moved(right, down);
+                paint(mask, (x + right, y + down), limits, color);
             }
         }
         for drawn in &runs {
             if let Some(mask) = drawn.outline() {
                 let color = drawn.format.color(Paint::Outline);
-                paint(mask, drawn.kept.pixel, color, everywhere);
+                paint(mask, drawn.kept.pixel, drawn.limits, color);
             }
         }
         for drawn in &runs {
@@ -469,12 +474,15 @@ impl Kept {
                     let width = self.arrangement.runs[drawn.kept.index].width;
                     let start = drawn.kept.start.x + drawn.kept.left;
                     let middle = (start + width * part * scale.aspect).round() as i32;
-                    paint(mask, pixel, first, (i32::MIN, middle));
-                    paint(mask, pixel, second, (middle, i32::MAX));
+                    let (mut left, mut right) = (drawn.limits, drawn.limits);
+                    left.x1 = left.x1.min(middle);
+                    right.x0 = right.x0.max(middle);
+                    paint(mask, pixel, left, first);
+                    paint(mask, pixel, right, second);
                     continue;
                 }
             };
-            paint(mask, pixel, color, everywhere);
+            paint(mask, pixel, drawn.limits, color);
         }
         self.clip_layers(&mut layers, shared.screen, scale, tools);
         self.add_box(&mut layers, shared, scale, &place);
@@ -482,8 +490,13 @@ impl Kept {
         true
     }
 
-    /// Finds out how a run is drawn at a time.
-    fn drawn<'a>(&'a self, kept: &'a KeptRun, time: f64) -> Option<Drawn<'a>> {
+    /// Finds out how a piece of a run is drawn at a time.
+    fn drawn<'a>(
+        &'a self,
+        kept: &'a KeptRun,
+        (piece, layers): &'a (Area, Later<Layers>),
+        time: f64,
+    ) -> Option<Drawn<'a>> {
         let run = &self.arrangement.runs[kept.index];
         let format = &self.moment.formats[run.format].0;
         let progress = run.syllable.map(|syllable| {
@@ -504,7 +517,8 @@ impl Kept {
             .is_some_and(|syllable| syllable.kind != KaraokeKind::Instant);
         Some(Drawn {
             kept,
-            layers: kept.layers.as_ref()?.get()?,
+            limits: piece.moved(kept.pixel.0, kept.pixel.1),
+            layers: layers.get()?,
             format,
             progress,
             waits: run
@@ -536,12 +550,11 @@ impl Kept {
                 y: scale.down(p.y),
             });
             let around = tools.polygons.bounds().map(Area::around);
-            let mut mask = Mask::new(around.unwrap_or_default().intersect(&limits));
+            let area = around.unwrap_or_default().intersect(&limits);
             let shapes = [(&tools.polygons, false)];
             let depth = tools.polygons.len();
-            tools
-                .canvas
-                .fill(&mut mask, &shapes, Point::default(), depth);
+            let canvas = &mut tools.canvas;
+            let (mask, _) = canvas.fill(area, &shapes, Point::default(), depth);
             self.clip = Some(ClipMask {
                 mask: Arc::new(mask),
                 limits,
@@ -569,7 +582,7 @@ impl Kept {
         let own = visible.moved(-visible.x0, -visible.y0);
         let is_right = |mask: &Mask| mask.area.width() >= own.width() && mask.area.y1 == own.y1;
         if !is_right(&self.event_box) {
-            let mut mask = Mask::new(own);
+            let mut mask = Mask::new(own, None);
             mask.data.fill(255);
             self.event_box = Arc::new(mask);
         }
@@ -588,9 +601,11 @@ impl Kept {
     }
 }
 
-/// A run at a moment.
+/// A piece of a run at a moment.
 struct Drawn<'a> {
     kept: &'a KeptRun,
+    /// What the piece is for. Its masks can go on where others continue.
+    limits: Area,
     layers: &'a Layers,
     format: &'a Format,
     /// For karaoke.
@@ -645,8 +660,8 @@ impl Builder<'_> {
         let turn = Turn::new(look, *scale);
         let is_boxed = look.border_style == BorderStyle::Box;
         let border = Point {
-            x: look.border.x * scale.border_x,
-            y: look.border.y * scale.border_y,
+            x: rounded(look.border.x * scale.border_x, PRECISION / 2.0),
+            y: rounded(look.border.y * scale.border_y, PRECISION / 2.0),
         };
         let shadow = Point {
             x: look.shadow.x * scale.border_x,
@@ -659,8 +674,8 @@ impl Builder<'_> {
             border: self.pen_width(border, turn.is_some()),
             has_outline: has_border || (is_boxed && has_shadow),
             blur: Point {
-                x: look.blur * scale.blur_x * BLUR_SCALE,
-                y: look.blur * scale.blur_y * BLUR_SCALE,
+                x: rounded_blur(look.blur * scale.blur_x * BLUR_SCALE),
+                y: rounded_blur(look.blur * scale.blur_y * BLUR_SCALE),
             },
             edge_blur: look.edge_blur,
             shadow: part,
@@ -686,6 +701,9 @@ impl Builder<'_> {
             self.add_letter(i, &mut run, &mut state, store, has_syllable);
             self.add_slabs(i, &mut run, &mut state);
         }
+        for slab in run.lines.iter_mut().chain(&mut run.boxes) {
+            *slab = slab.rounded();
+        }
         let (first, ascent, _) = state.first?;
         let left = if state.left.is_finite() {
             state.left
@@ -703,7 +721,7 @@ impl Builder<'_> {
             shadow: has_shadow.then_some(whole),
             start: Point::default(),
             pixel: (0, 0),
-            layers: None,
+            layers: Vec::new(),
         })
     }
 
@@ -727,12 +745,25 @@ impl Builder<'_> {
     ) {
         let letter = &self.arrangement.letters[i];
         let look = state.look;
+        let font = self.shaped.letters[i].font.map(|font| self.fonts.get(font));
+        let em = font.map_or(1.0, |font| font.units_per_em);
         let mut add = |shape: Shape, at: Point, font: Option<Face>, size: Point| {
             let start = Point {
                 x: letter.x + at.x,
                 y: letter.y + at.y,
             };
             let (at, local) = state.locate(self, start, letter.ascent);
+            let reach = match &shape {
+                Shape::Glyph(_) => em,
+                Shape::Drawing(drawing) => drawing.bounds.reach(),
+            };
+            let reach = reach.max(f64::MIN_POSITIVE);
+            let size = Point {
+                x: rounded(size.x * reach, PRECISION) / reach,
+                y: rounded(size.y * reach, PRECISION) / reach,
+            };
+            let largest = size.x.abs().max(size.y.abs());
+            let local = local.map(|local| local.rounded(reach * largest));
             let known = state
                 .pens
                 .iter()
@@ -991,6 +1022,11 @@ fn minus(a: Point, b: Point) -> Point {
         x: a.x - b.x,
         y: a.y - b.y,
     }
+}
+
+/// Changes a blur so little that nobody can see it.
+fn rounded_blur(sigma: f64) -> f64 {
+    rounded(sigma, (sigma / 64.0).max(PRECISION / 2.0))
 }
 
 /// The closest step of a pixel.

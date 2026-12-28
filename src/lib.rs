@@ -24,6 +24,7 @@
 //! ```
 
 mod blur;
+mod buffer;
 mod color;
 mod drawing;
 mod embedded;

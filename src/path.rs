@@ -66,6 +66,12 @@ impl Bounds {
             max: self.max.moved(by),
         }
     }
+
+    /// The largest of all coordinates.
+    pub(crate) fn reach(&self) -> f64 {
+        let ends = [self.min.x, self.min.y, self.max.x, self.max.y];
+        ends.into_iter().fold(0.0, |most, v| most.max(v.abs()))
+    }
 }
 
 fn mix(a: Point, b: Point, t: f64) -> Point {

@@ -101,7 +101,7 @@ impl Layer {
         };
         let mask = self.clipped.get_or_init(|| {
             let area = self.area;
-            let mut mask = Mask::new(area);
+            let mut mask = Mask::new(area, self.mask.data.pool());
             for y in area.y0..area.y1 {
                 let row = mask.row_mut(y, area.x0, area.x1);
                 row.copy_from_slice(
