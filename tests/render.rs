@@ -519,6 +519,34 @@ fn one_picture_for_everything() {
 }
 
 #[test]
+fn threads_change_nothing() {
+    let line = "abcdefghijklmnopqrstuvwxyz".repeat(2);
+    let events: Vec<String> = (0..30)
+        .map(|i| {
+            let (y, size) = (20 * i, 10 + i);
+            format!(
+                r"{{\pos(0,{y})\t(\fs{size}\frz{i})\bord2\blur{}\alpha&H40&}}{line}",
+                i % 4
+            )
+        })
+        .collect();
+    let events: Vec<&str> = events.iter().map(String::as_str).collect();
+    let script = script("1,1,1,2,10,10,10", &events);
+    let mut renderers = [1, 4].map(|threads| {
+        let mut renderer = Renderer::new(1200, 600);
+        renderer.add_font(&font("Blocks"));
+        renderer.set_threads(threads);
+        renderer
+    });
+    for time in [0, 5000, 9999] {
+        let [one, many] = &mut renderers;
+        assert!(one.render(&script, time) == many.render(&script, time));
+        assert_eq!(one.update(&script, time), many.update(&script, time));
+        assert!(one.picture() == many.picture());
+    }
+}
+
+#[test]
 fn painting_layers() {
     let script = script("1,1,1,2,10,10,10", &MOVING);
     let mut renderer = renderer();

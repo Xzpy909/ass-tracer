@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use crate::color::{Color, Rgb};
 use crate::embedded::{Decoder, EmbeddedFile, is_data};
+use crate::events::Events;
 use crate::number::{float, int};
 
 /// A subtitle script.
@@ -12,7 +13,7 @@ pub struct Script {
     /// The styles, in file order. [`Script::style`] finds one by name.
     pub styles: Vec<Style>,
     /// The events, in file order, comments included.
-    pub events: Vec<Event>,
+    pub events: Events,
     /// The files from `[Fonts]`.
     pub fonts: Vec<EmbeddedFile>,
     /// The files from `[Graphics]`.

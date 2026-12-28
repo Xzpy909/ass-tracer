@@ -65,6 +65,9 @@ pub(super) struct Masks {
     pub(super) fill: Arc<Mask>,
     /// The outline and what is inside of it, if there is one.
     pub(super) outline: Option<Arc<Mask>>,
+    /// Whether lines go around the letter like the hands of a clock. This is
+    /// only known if they all go the same way.
+    pub(super) clockwise: Option<bool>,
 }
 
 /// Memory for drawing that can be used again.
@@ -74,6 +77,7 @@ pub(super) struct Tools {
     pub(super) polygons: Polygons,
     pub(super) turned: Polygons,
     pub(super) sides: [Polygons; 2],
+    pub(super) around: [Polygons; 2],
 }
 
 /// The bits of numbers, where both zeros are the same.
@@ -188,12 +192,14 @@ impl Pen {
     }
 
     /// The pixels that a letter can touch, wherever in a pixel it starts.
-    pub(super) fn area(&self, shape: &Shape) -> Area {
+    pub(super) fn area(&self, shape: &Shape, with_outline: bool) -> Area {
+        let width = if with_outline {
+            self.manner.width()
+        } else {
+            self.manner.bolder
+        };
         self.with_path(shape, |_, bounds| {
-            let area = bounds.map(|bounds| {
-                let width = self.manner.width();
-                self.manner.area(bounds, width, Point::default())
-            });
+            let area = bounds.map(|bounds| self.manner.area(bounds, width, Point::default()));
             area.unwrap_or_default().with_room()
         })
     }
@@ -221,15 +227,27 @@ impl Pen {
 
     /// The masks of a letter that starts in some step of a pixel. They still
     /// have to be made if nobody needed them before.
-    pub(super) fn masks(&self, shape: &Shape, (x, y): (i32, i32)) -> Later<Masks> {
-        let phase = (x + y * STEPS) as u8;
+    pub(super) fn masks(
+        &self,
+        shape: &Shape,
+        (x, y): (i32, i32),
+        with_outline: bool,
+    ) -> Later<Masks> {
+        let steps = (x + y * STEPS) as u8;
+        let kind = if with_outline { 1 << 7 } else { 0 };
         let mut masks = self.masks.lock().unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(masks.entry((shape.number(), phase)).or_default())
+        Arc::clone(masks.entry((shape.number(), steps | kind)).or_default())
     }
 
     /// Makes those masks.
-    pub(super) fn make(&self, shape: &Shape, step: (i32, i32), tools: &mut Tools) -> Masks {
-        let masks = self.draw(shape, step, None, tools);
+    pub(super) fn make(
+        &self,
+        shape: &Shape,
+        step: (i32, i32),
+        with_outline: bool,
+        tools: &mut Tools,
+    ) -> Masks {
+        let masks = self.draw(shape, step, None, with_outline, tools);
         let outline = masks.outline.as_ref().map_or(0, |mask| mask.data.len());
         let bytes = masks.fill.data.len() + outline;
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -242,6 +260,7 @@ impl Pen {
         shape: &Shape,
         (x, y): (i32, i32),
         window: Option<Area>,
+        with_outline: bool,
         tools: &mut Tools,
     ) -> Masks {
         let at = Point {
@@ -250,8 +269,37 @@ impl Pen {
         };
         self.with_path(shape, |path, bounds| {
             let work = bounds.map(|bounds| Work::new(&self.manner, bounds, at, window));
-            work.map(|work| work.draw(path, tools)).unwrap_or_default()
+            let masks = work.map(|work| work.draw(path, with_outline, tools));
+            masks.unwrap_or_default()
         })
+    }
+
+    /// Whether [`Pen::surround`] works for a letter.
+    pub(super) fn can_surround(&self, shape: &Shape) -> bool {
+        self.with_path(shape, |_, bounds| {
+            let work = bounds.map(|bounds| Work::new(&self.manner, bounds, Point::default(), None));
+            work.is_none_or(|work| work.mirrored.is_some())
+        })
+    }
+
+    /// Adds the contours around a letter to those of others, so that all of
+    /// them can be filled at once. The first list is for contours that go
+    /// around like the hands of a clock, and the second one for those that
+    /// have to be taken away from them.
+    pub(super) fn surround(
+        &self,
+        shape: &Shape,
+        at: Point,
+        clockwise: Option<bool>,
+        around: &mut [Polygons; 2],
+        tools: &mut Tools,
+    ) {
+        self.with_path(shape, |path, bounds| {
+            if let Some(bounds) = bounds {
+                let work = Work::new(&self.manner, bounds, at, None);
+                work.surround(path, clockwise, around, tools);
+            }
+        });
     }
 }
 
@@ -288,26 +336,54 @@ impl<'a> Work<'a> {
         }
     }
 
-    fn draw(&self, path: &Path, tools: &mut Tools) -> Masks {
-        let Self { manner, zoom, .. } = self;
-        let mut polygons = std::mem::take(&mut tools.polygons);
-        polygons.clear();
-        path.flatten(&mut polygons, |p| {
-            let p = manner.upright(p);
+    /// The contours before they are turned.
+    fn flatten(&self, path: &Path, out: &mut Polygons) {
+        out.clear();
+        path.flatten(out, |p| {
+            let p = self.manner.upright(p);
             Point {
-                x: p.x * zoom,
-                y: p.y * zoom,
+                x: p.x * self.zoom,
+                y: p.y * self.zoom,
             }
         });
+    }
+
+    /// Turns a point.
+    fn place(&self, p: Point) -> Point {
+        self.manner.local.as_ref().map_or(p, |local| {
+            local.apply(Point {
+                x: p.x / self.zoom,
+                y: p.y / self.zoom,
+            })
+        })
+    }
+
+    /// The width of an outline before it is turned.
+    fn pen(&self, width: Point) -> Point {
+        Point {
+            x: width.x * self.zoom,
+            y: width.y * self.zoom,
+        }
+    }
+
+    fn draw(&self, path: &Path, with_outline: bool, tools: &mut Tools) -> Masks {
+        let manner = self.manner;
+        let mut polygons = std::mem::take(&mut tools.polygons);
+        self.flatten(path, &mut polygons);
         let zero = Point::default();
         let (mut fill, turns) = self.fill(&[(&polygons, false)], zero, polygons.len(), tools);
+        // Parts outside of the window could go around the other way.
+        let is_known = self.window.is_none() && turns.clockwise != turns.counterclockwise;
+        let clockwise = is_known.then_some(turns.clockwise);
         let mut sides = std::mem::take(&mut tools.sides);
         if manner.bolder != zero {
-            fill = self.widen(&polygons, &fill, turns, manner.bolder, &mut sides, tools);
+            let bolder = manner.bolder;
+            fill = self.widen(&polygons, &fill, clockwise, bolder, &mut sides, tools);
         }
-        let outline = (manner.border != zero).then(|| {
+        let has_outline = with_outline && manner.border != zero;
+        let outline = has_outline.then(|| {
             let width = manner.width();
-            let outline = self.widen(&polygons, &fill, turns, width, &mut sides, tools);
+            let outline = self.widen(&polygons, &fill, clockwise, width, &mut sides, tools);
             Arc::new(outline)
         });
         tools.sides = sides;
@@ -315,6 +391,7 @@ impl<'a> Work<'a> {
         Masks {
             fill: Arc::new(fill),
             outline,
+            clockwise,
         }
     }
 
@@ -332,22 +409,17 @@ impl<'a> Work<'a> {
             area = area.intersect(&window);
         }
         let mut mask = Mask::new(area);
-        let Some(local) = &self.manner.local else {
+        if self.manner.local.is_none() {
             let turns = tools.canvas.fill(&mut mask, shapes, self.at, depth);
             return (mask, turns);
-        };
+        }
         // In the same mask, one can be taken away from the other only if both
         // are filled together.
         let mut turned = [Polygons::default(), Polygons::default()];
         std::mem::swap(&mut turned[0], &mut tools.turned);
         for (turned, (shape, _)) in turned.iter_mut().zip(shapes) {
             turned.clear();
-            turned.extend(shape, |p| {
-                local.apply(Point {
-                    x: p.x / self.zoom,
-                    y: p.y / self.zoom,
-                })
-            });
+            turned.extend(shape, |p| self.place(p));
         }
         let pairs = turned
             .iter()
@@ -364,7 +436,7 @@ impl<'a> Work<'a> {
         &self,
         polygons: &Polygons,
         fill: &Mask,
-        turns: Turns,
+        clockwise: Option<bool>,
         width: Point,
         sides: &mut [Polygons; 2],
         tools: &mut Tools,
@@ -372,16 +444,11 @@ impl<'a> Work<'a> {
         let [one, other] = sides;
         one.clear();
         other.clear();
-        let pen = Point {
-            x: width.x * self.zoom,
-            y: width.y * self.zoom,
-        };
+        let pen = self.pen(width);
         let depth = polygons.lines();
-        // Parts outside of the window could go around the other way.
-        let is_known = self.window.is_none() && turns.clockwise != turns.counterclockwise;
-        if let Some(mirrored) = self.mirrored.filter(|_| is_known) {
+        if let (Some(clockwise), Some(mirrored)) = (clockwise, self.mirrored) {
             // One side is enough, because the other one is inside.
-            offset(polygons, pen, turns.clockwise != mirrored, one);
+            offset(polygons, pen, clockwise != mirrored, one);
             return self.fill(&[(one, false)], width, depth, tools).0;
         }
         offset(polygons, pen, true, one);
@@ -390,5 +457,36 @@ impl<'a> Work<'a> {
         let (mut mask, _) = self.fill(&shapes, width, depth, tools);
         mask.combine(fill, (0, 0), u8::max);
         mask
+    }
+
+    fn surround(
+        &self,
+        path: &Path,
+        clockwise: Option<bool>,
+        around: &mut [Polygons; 2],
+        tools: &mut Tools,
+    ) {
+        self.flatten(path, &mut tools.polygons);
+        let pen = self.pen(self.manner.width());
+        let mirrored = self.mirrored.unwrap_or(false);
+        let mut add = |left: bool, list: bool| {
+            let side = &mut tools.sides[0];
+            side.clear();
+            offset(&tools.polygons, pen, left, side);
+            around[usize::from(list)].extend(side, |p| {
+                let p = self.place(p);
+                Point {
+                    x: p.x + self.at.x,
+                    y: p.y + self.at.y,
+                }
+            });
+        };
+        match clockwise {
+            Some(clockwise) => add(clockwise != mirrored, !clockwise),
+            None => {
+                add(true, mirrored);
+                add(false, !mirrored);
+            }
+        }
     }
 }

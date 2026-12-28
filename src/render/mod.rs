@@ -10,9 +10,10 @@ mod paint;
 mod project;
 mod runs;
 mod text;
+mod threads;
 
+use std::cmp::Reverse;
 use std::num::NonZero;
-use std::sync::{Mutex, PoisonError};
 use std::thread;
 
 use crate::font::FontSet;
@@ -24,6 +25,7 @@ use kept::{Job, Kept, Shared};
 pub use layer::{Layer, Mask};
 use paint::Changes;
 use runs::Store;
+use threads::share;
 
 /// Sizes have to fit into the coordinates used for drawing.
 const MAX_SIDE: u32 = 1 << 15;
@@ -112,6 +114,8 @@ pub struct Renderer {
 struct Known {
     info: ScriptInfo,
     styles: Vec<Style>,
+    /// The version of the list of events.
+    events: u64,
 }
 
 /// How script coordinates relate to pixels.
@@ -263,7 +267,8 @@ impl Renderer {
             return None;
         }
         let layers = self.kept.iter().flat_map(|kept| &kept.layers);
-        self.changes.paint(layers, &mut self.picture, false);
+        self.changes
+            .paint(layers, &mut self.picture, false, self.threads);
         Some(area.into())
     }
 
@@ -294,7 +299,7 @@ impl Renderer {
             self.changes.add(layer.area);
         }
         let layers = self.kept.iter().flat_map(|kept| &kept.layers);
-        self.changes.paint(layers, &mut frame, true);
+        self.changes.paint(layers, &mut frame, true, self.threads);
         frame
     }
 
@@ -340,7 +345,7 @@ impl Renderer {
         for kept in &mut self.kept {
             kept.prepare(&mut shared, &mut jobs);
         }
-        make(&jobs, self.threads, &mut self.tools);
+        make(jobs, self.threads, &mut self.tools);
         for kept in &mut self.kept {
             if kept.draw(&shared, time, &mut self.tools[0]) {
                 self.changes.compare(&kept.old_layers, &kept.layers);
@@ -353,34 +358,51 @@ impl Renderer {
     /// Keeps what is known about events that are still visible, and starts
     /// with those that are new.
     fn choose_events(&mut self, script: &Script, time: i64) {
-        let is_known = self
-            .known
-            .as_ref()
-            .is_some_and(|known| known.info == script.info && known.styles == script.styles);
+        let version = script.events.version();
+        let is_like = |known: &Known| known.info == script.info && known.styles == script.styles;
+        let is_known = self.known.as_ref().is_some_and(is_like);
+        let same_list = self.known.as_ref().is_some_and(|k| k.events == version);
         if !is_known {
             self.known = Some(Known {
                 info: script.info.clone(),
                 styles: script.styles.clone(),
+                events: version,
             });
+        } else if let Some(known) = &mut self.known {
+            known.events = version;
         }
-        let events = script.events.iter().enumerate();
-        let mut visible: Vec<usize> = events
-            .filter(|(_, event)| !event.comment && event.start <= time && time < event.end)
-            .map(|(i, _)| i)
-            .collect();
+        let mut visible = script.events.numbers_at(time);
         visible.sort_by_key(|i| (script.events[*i].layer, script.events[*i].read_order));
+        let kept = self.kept.iter().map(|kept| kept.index);
+        if is_known && same_list && kept.eq(visible.iter().copied()) {
+            return;
+        }
+
         let old = std::mem::take(&mut self.kept);
         let mut old: Vec<Option<Kept>> = old.into_iter().map(Some).collect();
         let scale = self.scale(script);
+        // Most of the time, the next one is the one after the last one.
+        let mut next = 0;
         for index in visible {
             let event = &script.events[index];
-            let known = old.iter_mut().find(|kept| {
-                kept.as_ref()
-                    .is_some_and(|kept| kept.index == index && kept.event == *event)
+            let is_same = |kept: &Kept| {
+                if same_list {
+                    kept.index == index
+                } else {
+                    kept.event == *event
+                }
+            };
+            let mut places = (next..old.len()).chain(0..next);
+            let place = places.find(|i| old[*i].as_ref().is_some_and(is_same));
+            let known = place.and_then(|i| {
+                next = i + 1;
+                old[i].take()
             });
-            let known = known.and_then(Option::take);
             let kept = match known {
-                Some(kept) if is_known => kept,
+                Some(mut kept) if is_known => {
+                    kept.index = index;
+                    kept
+                }
                 known => {
                     let mut shared = Shared {
                         script,
@@ -434,33 +456,30 @@ impl Renderer {
     }
 }
 
-/// Makes masks, several at the same time if possible.
-fn make(jobs: &[Job], threads: usize, tools: &mut Vec<Tools>) {
-    let threads = threads.min(jobs.len()).max(1);
+/// Makes masks, several at the same time if that is worth it.
+fn make(mut jobs: Vec<Job>, limit: usize, tools: &mut Vec<Tools>) {
+    let mut letters = Vec::new();
+    let mut threads = 1;
+    if limit > 1 && !jobs.is_empty() {
+        // Several events can wait for the same masks, and several runs for the
+        // same letters. What takes longest comes first.
+        jobs.sort_unstable_by_key(|job| (Reverse(job.effort()), job.place()));
+        jobs.dedup_by_key(|job| job.place());
+        letters.extend(jobs.iter().flat_map(Job::missing_letters));
+        letters.sort_unstable_by_key(|letter| (Reverse(letter.effort), letter.place()));
+        letters.dedup_by_key(|letter| letter.place());
+        let effort = letters.iter().map(|letter| letter.effort).sum::<usize>()
+            + jobs.iter().map(Job::effort).sum::<usize>();
+        threads = threads::useful(effort, limit);
+    }
     if tools.len() < threads {
         tools.resize_with(threads, Tools::default);
     }
-    let jobs = Mutex::new(jobs.iter());
-    let work = |tools: &mut Tools| {
-        loop {
-            let next = jobs.lock().unwrap_or_else(PoisonError::into_inner).next();
-            let Some(job) = next else {
-                break;
-            };
-            job.layers.get_or_init(|| job.run.make(job.view, tools));
-        }
-    };
-    let (first, others) = tools.split_at_mut(1);
-    thread::scope(|scope| {
-        for tools in &mut others[..threads - 1] {
-            // Where there are no threads, this one does all the work.
-            let builder = thread::Builder::new();
-            if builder.spawn_scoped(scope, || work(tools)).is_err() {
-                break;
-            }
-        }
-        work(&mut first[0]);
-    });
+    let tools = &mut tools[..threads];
+    if threads > 1 {
+        share(letters.iter(), tools, |letter, tools| letter.make(tools));
+    }
+    share(jobs.iter(), tools, |job, tools| job.make(tools));
 }
 
 /// Moves events of one layer up or down until none covers another.

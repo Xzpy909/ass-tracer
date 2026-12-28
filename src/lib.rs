@@ -27,6 +27,7 @@ mod blur;
 mod color;
 mod drawing;
 mod embedded;
+mod events;
 mod font;
 mod number;
 mod path;
@@ -39,6 +40,7 @@ mod unicode;
 pub use color::{Color, Rgb};
 pub use drawing::{DrawCommand, Point, parse_drawing};
 pub use embedded::EmbeddedFile;
+pub use events::Events;
 pub use render::{Frame, Layer, Mask, Rect, Renderer};
 pub use script::{
     BorderStyle, Effect, Event, Script, ScriptInfo, Style, Warning, WarningKind, WrapStyle,

@@ -3,6 +3,7 @@
 use std::sync::{Arc, OnceLock};
 
 use super::Frame;
+use super::threads::{self, share};
 use crate::color::Rgb;
 use crate::raster::{Area, BLOCK, Mask};
 
@@ -135,32 +136,37 @@ fn divide(value: u16) -> u8 {
 fn blend(pixels: &mut [u8], coverage: &[u8], color: [u8; 4], opacity: u8) {
     let (blocks, rest) = coverage.as_chunks::<BLOCK>();
     let (pixels, pixels_left) = pixels.split_at_mut(4 * BLOCK * blocks.len());
-    let solid: [[u8; 4]; BLOCK] = [color; BLOCK];
+    let solid: [u8; 4 * BLOCK] = std::array::from_fn(|i| color[i % 4]);
     let pixels = pixels.as_chunks_mut::<{ 4 * BLOCK }>().0.iter_mut();
     for (pixels, coverage) in pixels.zip(blocks) {
         if *coverage == [0; BLOCK] {
             continue;
         }
         if opacity == 255 && *coverage == [255; BLOCK] {
-            pixels.copy_from_slice(solid.as_flattened());
+            *pixels = solid;
             continue;
         }
-        blend_block(pixels, coverage, color, opacity);
+        blend_block(pixels, coverage, &solid, opacity);
     }
     if !rest.is_empty() {
         let mut block = [0; 4 * BLOCK];
         let mut coverage = [0; BLOCK];
         block[..pixels_left.len()].copy_from_slice(pixels_left);
         coverage[..rest.len()].copy_from_slice(rest);
-        blend_block(&mut block, &coverage, color, opacity);
+        blend_block(&mut block, &coverage, &solid, opacity);
         pixels_left.copy_from_slice(&block[..pixels_left.len()]);
     }
 }
 
 /// This is written in small steps because the compiler makes each of them fast
 /// on its own.
-fn blend_block(pixels: &mut [u8; 4 * BLOCK], coverage: &[u8; BLOCK], color: [u8; 4], opacity: u8) {
-    let color: [u16; 16] = std::array::from_fn(|i| u16::from(color[i % 4]));
+#[inline(always)]
+fn blend_block(
+    pixels: &mut [u8; 4 * BLOCK],
+    coverage: &[u8; BLOCK],
+    color: &[u8; 4 * BLOCK],
+    opacity: u8,
+) {
     let opacity = u16::from(opacity);
     let divided = |v: [u16; 16]| v.map(|v| ((u32::from(v + 128) * 257) >> 16) as u16);
     let four_pixels = pixels.as_chunks_mut::<16>().0.iter_mut();
@@ -170,8 +176,9 @@ fn blend_block(pixels: &mut [u8; 4 * BLOCK], coverage: &[u8; BLOCK], color: [u8;
             alpha = divided(alpha.map(|v| v * opacity));
         }
         // Both parts together are at most 255 * 255.
-        let mix =
-            std::array::from_fn(|i| color[i] * alpha[i] + u16::from(pixels[i]) * (255 - alpha[i]));
+        let mix = std::array::from_fn(|i| {
+            u16::from(color[i]) * alpha[i] + u16::from(pixels[i]) * (255 - alpha[i])
+        });
         *pixels = divided(mix).map(|v| v as u8);
     }
 }
@@ -287,28 +294,44 @@ impl Changes {
         layers: impl Iterator<Item = &'a Layer>,
         frame: &mut Frame,
         is_blank: bool,
+        threads: usize,
     ) {
         for band in &mut self.bands {
             join(band);
         }
+        let columns = self.bands.iter().map(|band| {
+            let widths = band.iter().map(|(x0, x1)| (x1 - x0) as usize);
+            widths.sum()
+        });
+        let columns: Vec<usize> = columns.collect();
         // Which layers there are in each band, from back to front.
         let mut lists: Vec<Vec<&Layer>> = vec![Vec::new(); self.bands.len()];
+        let mut effort = 0;
         for layer in layers.filter(|layer| layer.is_visible()) {
-            let (first, end) = (layer.area.y0 as usize / BAND, layer.area.y1 as usize);
-            for i in first..end.div_ceil(BAND) {
-                if !self.bands[i].is_empty() {
+            let rows = layer.area.y0 as usize..layer.area.y1 as usize;
+            for i in rows.start / BAND..rows.end.div_ceil(BAND) {
+                if columns[i] > 0 {
                     lists[i].push(layer);
+                    let rows = rows.end.min((i + 1) * BAND) - rows.start.max(i * BAND);
+                    // A pixel takes less than a nanosecond, and many are not
+                    // covered at all.
+                    effort += rows * layer.area.width().min(columns[i]) / 4;
                 }
             }
         }
+        let threads = threads::useful(effort, threads);
         let stride = 4 * self.width as usize;
         let rows = frame.pixels.chunks_mut(BAND * stride);
-        let mut row = Vec::new();
-        for (i, (pixels, (layers, band))) in rows.zip(lists.iter().zip(&self.bands)).enumerate() {
-            if !band.is_empty() {
-                paint_band(pixels, stride, i * BAND, layers, band, is_blank, &mut row);
-            }
-        }
+        let bands = rows.zip(lists.iter().zip(&self.bands)).enumerate();
+        let bands = bands.filter(|(_, (_, (_, columns)))| !columns.is_empty());
+        let mut buffers = vec![Vec::new(); threads];
+        share(
+            bands,
+            &mut buffers,
+            |(i, (pixels, (layers, columns))), row| {
+                paint_band(pixels, stride, i * BAND, layers, columns, is_blank, row);
+            },
+        );
         self.clear();
     }
 }

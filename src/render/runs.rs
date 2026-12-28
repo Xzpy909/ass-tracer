@@ -14,6 +14,10 @@ use crate::raster::{Area, Mask};
 /// A letter that has more pixels than this is not kept for others.
 const LARGE_LETTER: usize = 1 << 20;
 
+/// How many times larger than a run its letters are together, if they are so
+/// wide that it is better to draw all outlines at once.
+const CROWD: usize = 3;
+
 /// How much memory a run may use to be ready for other steps of a pixel.
 const MEMORY: usize = 1 << 21;
 
@@ -32,6 +36,9 @@ pub(super) struct Run {
     /// The pixels that it can touch before it is made soft, wherever in a
     /// pixel it starts.
     area: Area,
+    /// Whether outlines are so wide that it is faster to draw those of all
+    /// letters at once.
+    is_crowded: bool,
     made: Mutex<Vec<Made>>,
 }
 
@@ -55,7 +62,7 @@ pub(super) struct Letter {
     pub(super) shape: Shape,
     pub(super) x: i32,
     pub(super) y: i32,
-    /// The pixels that it can touch, from its own start.
+    /// The pixels that its masks can touch, from its own start.
     pub(super) area: Area,
 }
 
@@ -96,6 +103,22 @@ pub(super) struct Layers {
     rim: OnceLock<Arc<Mask>>,
     /// Shadows of the outline with and without the letters.
     shadows: [OnceLock<Arc<Mask>>; 2],
+}
+
+/// The masks of a letter, and the pixel in which it starts.
+struct Part<'a> {
+    letter: &'a Letter,
+    masks: Masks,
+    pixel: (i32, i32),
+}
+
+impl Letter {
+    /// The pixel in which it starts, and where in that pixel.
+    fn start(&self, view: View) -> ((i32, i32), (i32, i32)) {
+        let (x, y) = (self.x + view.step.0, self.y + view.step.1);
+        let pixel = (x.div_euclid(STEPS), y.div_euclid(STEPS));
+        (pixel, (x.rem_euclid(STEPS), y.rem_euclid(STEPS)))
+    }
 }
 
 /// Moves something by a number of pixels, of which only the part after the
@@ -188,8 +211,10 @@ impl Run {
 
     /// Finds out how large it is, which has to be done first.
     pub(super) fn measure(&mut self) {
+        let mut together = 0usize;
         let letters = self.letters.iter_mut().map(|letter| {
-            letter.area = letter.pen.area(&letter.shape);
+            letter.area = letter.pen.area(&letter.shape, true);
+            together = together.saturating_add(letter.area.size());
             let (x, y) = (letter.x.div_euclid(STEPS), letter.y.div_euclid(STEPS));
             letter.area.moved(x, y).with_room()
         });
@@ -197,6 +222,15 @@ impl Run {
         let boxes = self.boxes.iter().map(|slab| slab.area(Point::default()));
         let areas = letters.chain(lines.chain(boxes).map(|area| area.with_room()));
         self.area = areas.fold(Area::default(), |all, area| all.union(&area));
+        self.is_crowded = self.effects.has_outline
+            && self.boxes.is_empty()
+            && together / CROWD > self.area.size()
+            && (self.letters.iter()).all(|letter| letter.pen.can_surround(&letter.shape));
+        if self.is_crowded {
+            for letter in &mut self.letters {
+                letter.area = letter.pen.area(&letter.shape, false);
+            }
+        }
     }
 
     /// How far it reaches beyond its area because it is soft.
@@ -261,9 +295,7 @@ impl Run {
     fn kept_letters(&self, view: View) -> impl Iterator<Item = (&Letter, (i32, i32), (i32, i32))> {
         let area = view.window.unwrap_or(self.area);
         self.letters.iter().filter_map(move |letter| {
-            let (x, y) = (letter.x + view.step.0, letter.y + view.step.1);
-            let pixel = (x.div_euclid(STEPS), y.div_euclid(STEPS));
-            let step = (x.rem_euclid(STEPS), y.rem_euclid(STEPS));
+            let (pixel, step) = letter.start(view);
             let touched = letter.area.moved(pixel.0, pixel.1).intersect(&area);
             let is_kept = !touched.is_empty() && letter.area.size() <= LARGE_LETTER;
             is_kept.then_some((letter, pixel, step))
@@ -271,22 +303,34 @@ impl Run {
     }
 
     /// The masks of letters that are missing before the run can be made.
-    pub(super) fn missing_letters(&self, view: View) -> Vec<MissingLetter> {
-        let letters = self.kept_letters(view).filter_map(|(letter, _, step)| {
-            let masks = letter.pen.masks(&letter.shape, step);
+    pub(super) fn missing_letters(&self, view: View) -> impl Iterator<Item = MissingLetter> {
+        self.kept_letters(view).filter_map(|(letter, _, step)| {
+            let with_outline = !self.is_crowded;
+            let masks = letter.pen.masks(&letter.shape, step, with_outline);
             masks.get().is_none().then(|| MissingLetter {
                 pen: Arc::clone(&letter.pen),
                 shape: letter.shape.clone(),
                 step,
+                with_outline,
                 masks,
+                effort: 1500 + letter.area.size() / 2,
             })
-        });
-        letters.collect()
+        })
+    }
+
+    /// About how many nanoseconds it takes to make the masks from those of
+    /// the letters.
+    pub(super) fn effort(&self, view: View) -> usize {
+        let (x, y) = self.softness();
+        let size = view.window.unwrap_or(self.area).grown(x, y).size();
+        let is_soft = self.effects.blur != Point::default() || self.effects.edge_blur > 0;
+        let outlines = if self.is_crowded { 2 * size } else { 0 };
+        size / 4 + if is_soft { size } else { 0 } + outlines
     }
 
     /// Makes the masks.
     pub(super) fn make(&self, view: View, tools: &mut Tools) -> Layers {
-        let Masks { fill, outline } = self.sharp(view, tools);
+        let Masks { fill, outline, .. } = self.sharp(view, tools);
         let soften = |mask: &mut Arc<Mask>| {
             if self.effects.blur != Point::default() && !mask.is_empty() {
                 *mask = Arc::new(blur::gaussian(
@@ -313,91 +357,132 @@ impl Run {
         layers
     }
 
-    /// Puts the letters next to each other, without making anything soft.
-    fn sharp(&self, view: View, tools: &mut Tools) -> Masks {
-        let has_slabs = !self.lines.is_empty() || !self.boxes.is_empty();
-        let make = |letter: &Letter, step: (i32, i32), tools: &mut Tools| {
-            let masks = letter.pen.masks(&letter.shape, step);
-            let made = masks.get_or_init(|| letter.pen.make(&letter.shape, step, tools));
-            made.clone()
-        };
-        let mut parts: Vec<(Masks, (i32, i32))> = Vec::with_capacity(self.letters.len());
-        parts.extend(
-            self.kept_letters(view)
-                .map(|(letter, pixel, step)| (make(letter, step, tools), pixel)),
-        );
-        // Those that are too large to be kept.
+    /// The masks of all letters that a view needs, and where they are.
+    fn parts(&self, view: View, tools: &mut Tools) -> Vec<Part<'_>> {
+        let with_outline = !self.is_crowded;
         let window = view.window.unwrap_or(self.area);
+        let mut parts = Vec::with_capacity(self.letters.len());
+        for (letter, pixel, step) in self.kept_letters(view) {
+            let masks = letter.pen.masks(&letter.shape, step, with_outline);
+            let made =
+                masks.get_or_init(|| letter.pen.make(&letter.shape, step, with_outline, tools));
+            parts.push(Part {
+                letter,
+                masks: made.clone(),
+                pixel,
+            });
+        }
+        // Those that are too large to be kept.
         for letter in &self.letters {
             let own = letter.area;
             if own.size() <= LARGE_LETTER {
                 continue;
             }
-            let (x, y) = (letter.x + view.step.0, letter.y + view.step.1);
-            let pixel = (x.div_euclid(STEPS), y.div_euclid(STEPS));
-            let step = (x.rem_euclid(STEPS), y.rem_euclid(STEPS));
+            let (pixel, step) = letter.start(view);
             let window = window.moved(-pixel.0, -pixel.1);
             // As a whole it can be drawn in a simpler way.
             let window = (window.intersect(&own) != own).then_some(window);
-            let masks = letter.pen.draw(&letter.shape, step, window, tools);
-            parts.push((masks, pixel));
+            let pen = &letter.pen;
+            parts.push(Part {
+                letter,
+                masks: pen.draw(&letter.shape, step, window, with_outline, tools),
+                pixel,
+            });
         }
-        if let [(masks, (0, 0))] = &parts[..]
-            && !has_slabs
-            && view.window.is_none()
-        {
-            return masks.clone();
-        }
+        parts
+    }
 
-        let mut result = Masks::default();
-        let around = |area: Area, by: (i32, i32)| area.moved(by.0, by.1);
-        let areas = parts.iter().map(|(masks, by)| around(masks.fill.area, *by));
-        let fill = areas.fold(Area::default(), |all, area| all.union(&area));
-        let lines = self.lines.iter().map(|slab| slab.area(Point::default()));
-        let lines = lines.map(|area| area.with_room());
-        let fill = lines.fold(fill, |all, area| all.union(&area));
-        let mut mask = Mask::new(fill.intersect(&window));
-        for (masks, by) in &parts {
-            mask.add(&masks.fill, *by);
+    /// Puts the letters next to each other, without making anything soft.
+    fn sharp(&self, view: View, tools: &mut Tools) -> Masks {
+        let parts = self.parts(view, tools);
+        if let [part] = &parts[..]
+            && part.pixel == (0, 0)
+            && self.lines.is_empty()
+            && self.boxes.is_empty()
+            && view.window.is_none()
+            && !self.is_crowded
+        {
+            return part.masks.clone();
         }
+        let window = view.window.unwrap_or(self.area);
+        let join = |parts: &[(&Mask, (i32, i32))], others: Area| {
+            let areas = parts.iter().map(|(mask, (x, y))| mask.area.moved(*x, *y));
+            let area = areas.fold(others, |all, area| all.union(&area));
+            let mut joined = Mask::new(area.intersect(&window));
+            for (mask, by) in parts {
+                joined.add(mask, *by);
+            }
+            joined
+        };
         let step = Point {
             x: f64::from(view.step.0) / f64::from(STEPS),
             y: f64::from(view.step.1) / f64::from(STEPS),
         };
-        self.fill_slabs(&mut mask, &self.lines, None, step, tools);
-        result.fill = Arc::new(mask);
+        let around = |slabs: &[Slab], border: Point| {
+            let areas = slabs.iter().map(|slab| slab.area(border).with_room());
+            areas.fold(Area::default(), |all, area| all.union(&area))
+        };
+
+        let fills = parts.iter().map(|part| (&*part.masks.fill, part.pixel));
+        let fills: Vec<(&Mask, (i32, i32))> = fills.collect();
+        let mut fill = join(&fills, around(&self.lines, Point::default()));
+        self.fill_slabs(&mut fill, &self.lines, None, step, tools);
         if !self.effects.has_outline {
-            return result;
+            return Masks {
+                fill: Arc::new(fill),
+                ..Masks::default()
+            };
         }
 
-        let areas = parts.iter().filter_map(|(masks, by)| {
-            let outline = masks.outline.as_ref()?;
-            Some(around(outline.area, *by))
-        });
-        let outline = areas.fold(Area::default(), |all, area| all.union(&area));
-        let lines = self.lines.iter().map(|slab| slab.area(self.effects.border));
-        let boxes = self.boxes.iter().map(|slab| slab.area(Point::default()));
-        let slabs = lines.chain(boxes).map(|area| area.with_room());
-        let outline = slabs.fold(outline, |all, area| all.union(&area));
-        let mut mask = Mask::new(outline.intersect(&window));
-        for (masks, by) in &parts {
-            if let Some(outline) = &masks.outline {
-                mask.add(outline, *by);
-            }
-        }
-        if self.boxes.is_empty() {
-            self.fill_slabs(
-                &mut mask,
-                &self.lines,
-                Some(self.effects.border),
-                step,
-                tools,
-            );
+        let (slabs, border) = if self.boxes.is_empty() {
+            (&self.lines, self.effects.border)
         } else {
-            self.fill_slabs(&mut mask, &self.boxes, None, step, tools);
+            (&self.boxes, Point::default())
+        };
+        let mut outline = if self.is_crowded {
+            let mut outline = Mask::new(window);
+            self.surround(&mut outline, &parts, view, tools);
+            outline.combine(&fill, (0, 0), u8::max);
+            outline
+        } else {
+            let outlines = parts
+                .iter()
+                .filter_map(|part| Some((&**part.masks.outline.as_ref()?, part.pixel)));
+            let outlines: Vec<(&Mask, (i32, i32))> = outlines.collect();
+            join(&outlines, around(slabs, border))
+        };
+        let border = self.boxes.is_empty().then_some(border);
+        self.fill_slabs(&mut outline, slabs, border, step, tools);
+        Masks {
+            fill: Arc::new(fill),
+            outline: Some(Arc::new(outline)),
+            clockwise: None,
         }
-        result.outline = Some(Arc::new(mask));
-        result
+    }
+
+    /// Draws the outlines of all letters at once.
+    fn surround(&self, mask: &mut Mask, parts: &[Part], view: View, tools: &mut Tools) {
+        let mut around = std::mem::take(&mut tools.around);
+        around.iter_mut().for_each(Polygons::clear);
+        for letter in &self.letters {
+            // Those outside of the window can still have a part of their
+            // outline in it.
+            let same = |part: &&Part| std::ptr::eq(part.letter, letter);
+            let part = parts.iter().find(same);
+            let clockwise = part.and_then(|part| part.masks.clockwise);
+            let at = Point {
+                x: f64::from(letter.x + view.step.0) / f64::from(STEPS),
+                y: f64::from(letter.y + view.step.1) / f64::from(STEPS),
+            };
+            letter
+                .pen
+                .surround(&letter.shape, at, clockwise, &mut around, tools);
+        }
+        let shapes = [(&around[0], false), (&around[1], true)];
+        let depth = around.iter().map(Polygons::lines).sum();
+        let canvas = &mut tools.canvas;
+        canvas.fill(mask, &shapes, Point::default(), depth);
+        tools.around = around;
     }
 
     fn fill_slabs(
@@ -427,13 +512,24 @@ pub(super) struct MissingLetter {
     pen: Arc<Pen>,
     shape: Shape,
     step: (i32, i32),
+    with_outline: bool,
     masks: Later<Masks>,
+    /// About how many nanoseconds it takes.
+    pub(super) effort: usize,
 }
 
 impl MissingLetter {
+    /// The same for equal letters only.
+    pub(super) fn place(&self) -> *const OnceLock<Masks> {
+        Arc::as_ptr(&self.masks)
+    }
+
     pub(super) fn make(&self, tools: &mut Tools) {
+        let Self {
+            step, with_outline, ..
+        } = *self;
         self.masks
-            .get_or_init(|| self.pen.make(&self.shape, self.step, tools));
+            .get_or_init(|| self.pen.make(&self.shape, step, with_outline, tools));
     }
 }
 

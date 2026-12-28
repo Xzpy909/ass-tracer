@@ -9,7 +9,7 @@ use super::glyphs::{Later, Manner, Pen, STEPS, Shape, Tools};
 use super::layout::{Arrangement, Place};
 use super::paint::{Layer, without};
 use super::project::{Local, Turn};
-use super::runs::{Effects, Layers, Letter, Run, Slab, Store, View};
+use super::runs::{Effects, Layers, Letter, MissingLetter, Run, Slab, Store, View};
 use super::text::{Shaped, has_same_glyphs};
 use crate::blur;
 use crate::color::{Color, Rgb};
@@ -99,9 +99,29 @@ struct KeptRun {
 
 /// Masks of a run that somebody has to make.
 pub(super) struct Job {
-    pub(super) run: Arc<Run>,
-    pub(super) view: View,
-    pub(super) layers: Later<Layers>,
+    run: Arc<Run>,
+    view: View,
+    layers: Later<Layers>,
+}
+
+impl Job {
+    /// The same for equal masks only.
+    pub(super) fn place(&self) -> *const OnceLock<Layers> {
+        Arc::as_ptr(&self.layers)
+    }
+
+    pub(super) fn missing_letters(&self) -> impl Iterator<Item = MissingLetter> {
+        self.run.missing_letters(self.view)
+    }
+
+    /// About how many nanoseconds it takes, without the letters.
+    pub(super) fn effort(&self) -> usize {
+        self.run.effort(self.view)
+    }
+
+    pub(super) fn make(&self, tools: &mut Tools) {
+        self.layers.get_or_init(|| self.run.make(self.view, tools));
+    }
 }
 
 /// The mask of a clip with a drawing.
