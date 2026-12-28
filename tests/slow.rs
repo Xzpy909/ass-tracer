@@ -322,6 +322,28 @@ fn many_large_layers() {
     show(&[], &one.repeat(10_000));
 }
 
+fn many_moving_events() {
+    // Each of them needs other masks for every step of a pixel.
+    let mut events = String::new();
+    for i in 0..2000 {
+        let place = format!("{},{}", i % 100 * 19, i / 100 * 18);
+        let text = format!(
+            "{{\\move({place},9,9)\\blur{}\\fs{}}}ab",
+            i % 90,
+            20 + i / 90
+        );
+        events += &event(&text);
+    }
+    let glyph = zigzag(4, 900);
+    let tables = [(b"loca", longs(&[0, 0, glyph.len()])), (b"glyf", glyph)];
+    let script = Script::parse(format!("{HEAD}{events}").as_bytes());
+    let mut renderer = Renderer::new(1920, 1080);
+    renderer.add_font(&font(2, &tables));
+    for i in 0..8 {
+        renderer.update(&script, 40 * i);
+    }
+}
+
 fn many_large_boxes() {
     let head = HEAD.replace(",1,3,3,2,", ",4,3,3,2,");
     let text = event("{\\pos(960,1000)\\fs900}a a").repeat(10_000);
@@ -817,6 +839,49 @@ fn glyphs_of_changing_glyphs() {
     }
 }
 
+/// Lines of text that stand at all angles, which is a lot to draw. They are the
+/// same each time.
+fn turned_lines(count: u32, sizes: std::ops::Range<u32>, blur: u32) -> String {
+    let mut seed = 1u32;
+    let mut random = |range: std::ops::Range<u32>| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        range.start + (seed >> 8) % range.len() as u32
+    };
+    let mut events = HEAD.to_owned();
+    for i in 0..count {
+        let (x, y, angle) = (random(0..1920), random(0..1080), random(0..360));
+        let (blur, size, color) = (random(0..blur), random(sizes.clone()), random(0..1 << 24));
+        events += &event(&format!(
+            "{{\\pos({x},{y})\\frz{angle}\\blur{blur}\\fs{size}\\c&H{color:X}&}}Whiplash and Moonforge meet Calypso at the harbour {i}"
+        ));
+    }
+    events
+}
+
+/// Pictures that are full, but honest, have everything at once.
+#[test]
+fn nothing_is_missing() {
+    let glyph = zigzag(4, 900);
+    let tables = [
+        (b"loca", longs(&[0, 0, glyph.len()])),
+        (b"glyf", glyph),
+        (b"hmtx", words(&[600, 0])),
+    ];
+    let font = font(2, &tables);
+    for script in [turned_lines(100, 60..200, 6), turned_lines(500, 20..30, 2)] {
+        let script = Script::parse(script.as_bytes());
+        let [some, all] = [true, false].map(|is_limited| {
+            let mut renderer = Renderer::new(1920, 1080);
+            if !is_limited {
+                renderer.set_limit(None);
+            }
+            renderer.add_font(&font);
+            renderer.render(&script, 1000)
+        });
+        assert!(some == all);
+    }
+}
+
 macro_rules! tests {
     ($($name:ident)*) => {
         mod all {
@@ -830,7 +895,7 @@ tests! {
     other_events_at_once long_text long_words long_text_of_different_letters
     missing_letters_and_many_fonts missing_letters_in_many_formats many_wanted_fonts
     nested_directions marks_without_end nested_changes wide_outlines many_drawings slow_clips
-    large_masks many_large_layers many_large_boxes crowded_outlines boxes glyphs_of_large_glyphs large_glyphs
+    large_masks many_large_layers many_moving_events many_large_boxes crowded_outlines boxes glyphs_of_large_glyphs large_glyphs
     large_postscript_glyphs many_changes_of_postscript measures_with_many_changes many_tables
     long_dictionaries many_names many_lookups_and_runs rules_that_use_rules
     rules_that_make_text_longer rules_that_join_text marks_with_rules letters_that_connect

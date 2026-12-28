@@ -211,6 +211,13 @@ impl Pen {
         self.bytes.load(Ordering::Relaxed)
     }
 
+    /// Forgets all masks. They are made again when they are needed.
+    pub(super) fn forget(&self) {
+        let mut masks = self.masks.lock().unwrap_or_else(PoisonError::into_inner);
+        masks.clear();
+        self.bytes.store(0, Ordering::Relaxed);
+    }
+
     /// The path of a shape and the rectangle around it.
     fn with_path<T>(&self, shape: &Shape, action: impl FnOnce(&Path, Option<Bounds>) -> T) -> T {
         match shape {
