@@ -53,6 +53,21 @@ impl Names {
         names
     }
 
+    /// About how many bytes it takes to read them from a table and to store
+    /// them.
+    pub(super) fn size(&self, table: &[u8]) -> usize {
+        let count = usize::from(u16_at(table, 2).unwrap_or(0)).min(MAX_READ);
+        let lists = [
+            &self.families,
+            &self.full,
+            &self.postscript,
+            &self.other_families,
+            &self.others,
+        ];
+        let names = lists.into_iter().flatten();
+        16 * count + names.map(|name| 32 + name.len()).sum::<usize>()
+    }
+
     /// Changes the names to those of a form of a variable font. They come from
     /// the numbers of the names for its style and for PostScript.
     pub(super) fn add_form(

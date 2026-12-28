@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use crate::color::{Color, ColorSpace, Rgb};
 use crate::embedded::{Decoder, EmbeddedFile, is_data};
@@ -310,11 +311,7 @@ impl Script {
     /// count, and neither does the case of `Default`. An unknown name gives
     /// the style called `Default`, or without one a built-in style.
     pub fn style(&self, name: &str) -> Cow<'_, Style> {
-        let name = name.trim_start_matches('*');
-        let is_default = name.eq_ignore_ascii_case("Default");
-        let named = self.named_style(name).filter(|_| !is_default);
-        let style = named.or_else(|| self.named_style("Default"));
-        style.unwrap_or_default()
+        event_style(name, |name| self.named_style(name))
     }
 
     /// Finds a style by its exact name. There is always one called `Default`.
@@ -323,6 +320,39 @@ impl Script {
     /// event's own style.
     pub fn named_style(&self, name: &str) -> Option<Cow<'_, Style>> {
         let own = self.styles.iter().rev().find(|style| style.name == name);
+        own.map(Cow::Borrowed)
+            .or_else(|| (name == "Default").then(Cow::default))
+    }
+}
+
+/// Finds the style for an event with a function that finds one by its exact
+/// name.
+fn event_style<'a>(name: &str, find: impl Fn(&str) -> Option<Cow<'a, Style>>) -> Cow<'a, Style> {
+    let name = name.trim_start_matches('*');
+    let is_default = name.eq_ignore_ascii_case("Default");
+    let named = find(name).filter(|_| !is_default);
+    named.or_else(|| find("Default")).unwrap_or_default()
+}
+
+/// Where the styles of a script are, by name. This finds the same ones as the
+/// script itself, but without looking at all of them each time.
+#[derive(Debug)]
+pub(crate) struct StyleNames(HashMap<String, usize>);
+
+impl StyleNames {
+    pub(crate) fn new(styles: &[Style]) -> Self {
+        let names = styles.iter().map(|style| style.name.clone());
+        Self(names.zip(0..).collect())
+    }
+
+    /// See [`Script::style`].
+    pub(crate) fn style<'a>(&self, script: &'a Script, name: &str) -> Cow<'a, Style> {
+        event_style(name, |name| self.named_style(script, name))
+    }
+
+    /// See [`Script::named_style`].
+    pub(crate) fn named_style<'a>(&self, script: &'a Script, name: &str) -> Option<Cow<'a, Style>> {
+        let own = self.0.get(name).and_then(|i| script.styles.get(*i));
         own.map(Cow::Borrowed)
             .or_else(|| (name == "Default").then(Cow::default))
     }
@@ -623,6 +653,8 @@ struct Parser {
     event_format: Option<Vec<String>>,
     /// Whether the script says that FFmpeg made it.
     is_by_ffmpeg: bool,
+    /// Which of [`HEADERS`] there are, as bits.
+    known_headers: u16,
     /// Whether outlines should be scaled if no header says anything about it.
     /// For years libass did that, and some scripts were only made for it.
     is_scaled: bool,
@@ -639,6 +671,7 @@ impl Default for Parser {
             style_format: None,
             event_format: None,
             is_by_ffmpeg: false,
+            known_headers: 0,
             is_scaled: false,
             file: None,
         }
@@ -696,7 +729,11 @@ impl Parser {
             // Only the end counts, and unknown types change nothing.
             self.ssa = value.ends_with("4.00") || (self.ssa && !value.ends_with("4.00+"));
         }
-        if !self.is_lost || HEADERS.iter().any(|name| key.eq_ignore_ascii_case(name)) {
+        let known = HEADERS
+            .iter()
+            .position(|name| key.eq_ignore_ascii_case(name));
+        self.known_headers |= known.map_or(0, |index| 1 << index);
+        if !self.is_lost || known.is_some() {
             let headers = &mut self.script.info.headers;
             headers.push((key.to_owned(), value.to_owned()));
         }
@@ -803,11 +840,9 @@ impl Parser {
     /// Whether FFmpeg made this script out of other subtitles between 2014
     /// and 2020, and nobody changed it since.
     fn is_old_conversion(&self) -> bool {
-        let Script { info, styles, .. } = &self.script;
-        let headers = HEADERS.iter().filter(|name| info.header(name).is_some());
         self.is_by_ffmpeg
-            && headers.eq(&HEADERS[..3])
-            && matches!(&styles[..], [style] if style.name.starts_with("Default"))
+            && self.known_headers == 0b111
+            && matches!(&self.script.styles[..], [style] if style.name.starts_with("Default"))
     }
 }
 

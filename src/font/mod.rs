@@ -15,8 +15,10 @@ mod shape;
 mod variations;
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::ops::RangeInclusive;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use crate::drawing::Point;
 use crate::path::{Bounds, Path};
@@ -27,7 +29,7 @@ use reader::{i16_at, slice, u16_at, u32_at};
 pub(crate) use set::{FontSet, Wanted};
 use shape::Lookups;
 pub(crate) use shape::{Options, Placed, lies_down};
-use variations::{Changes, Form};
+use variations::{Changes, Form, Measures};
 
 /// The height in pixels at which the original renderer loads fonts. It rounds
 /// the widths of letters to whole pixels at that size.
@@ -47,10 +49,19 @@ const CHUNK: usize = 64;
 /// About how many typefaces a file can have, with all forms of variable fonts.
 const MAX_FONTS: usize = 1024;
 
+/// How many tables a font can have. Those of real fonts are not even half of
+/// it.
+const MAX_TABLES: usize = 256;
+
+/// How many parts of outlines are kept, for all fonts together.
+const MAX_PARTS: usize = 1 << 21;
+
 /// The shape of a glyph in font units, with y upwards.
 #[derive(Debug, Default)]
 pub(crate) struct Outline {
     pub(crate) path: Path,
+    /// About how long all lines are together, horizontally and vertically.
+    pub(crate) length: Point,
     /// The rectangle around it, and the same if it is slanted.
     bounds: [Option<Bounds>; 2],
     /// How much wider this makes the glyph.
@@ -71,6 +82,72 @@ impl Outline {
 
 /// Outlines that were read before, by glyph.
 type Chunk = [OnceLock<Arc<Outline>>; CHUNK];
+
+/// Limits for the outlines of all fonts together. A small font can have a lot
+/// of large ones, because glyphs can share what they are made of.
+#[derive(Debug)]
+pub(crate) struct Reading {
+    /// How many points can still be read.
+    left: AtomicUsize,
+    /// How many parts of outlines are kept.
+    kept: AtomicUsize,
+}
+
+impl Default for Reading {
+    fn default() -> Self {
+        Self {
+            left: AtomicUsize::new(usize::MAX),
+            kept: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Reading {
+    /// Starts with the next picture, for which this many points can be read.
+    /// Returns whether so much is kept that it should be forgotten.
+    pub(crate) fn start(&self, points: usize) -> bool {
+        self.left.store(points, Relaxed);
+        self.kept.load(Relaxed) > MAX_PARTS
+    }
+
+    pub(crate) fn forget(&self, fonts: &[Arc<Font>]) {
+        fonts.iter().for_each(|font| font.forget_outlines());
+        self.kept.store(0, Relaxed);
+    }
+
+    fn has_time(&self) -> bool {
+        self.left.load(Relaxed) > 0
+    }
+
+    /// Notes that an outline was read.
+    fn add(&self, points: usize, parts: usize) {
+        // Several threads at once can make it a little less exact.
+        let left = self.left.load(Relaxed);
+        self.left.store(left.saturating_sub(points), Relaxed);
+        self.kept.fetch_add(parts, Relaxed);
+    }
+}
+
+/// Reads the typefaces of a file.
+struct Loader<'a> {
+    data: Arc<[u8]>,
+    /// About how many bytes may still be looked at or stored.
+    room: &'a mut usize,
+    reading: &'a Arc<Reading>,
+    /// How much of the rules for glyphs may be read.
+    effort: Arc<AtomicUsize>,
+    /// Typefaces often have the same rules. These are known by where they are.
+    lookups: HashMap<(bool, usize, usize), Arc<Lookups>>,
+}
+
+impl Loader<'_> {
+    /// Uses up some room, if there is enough.
+    fn take(&mut self, bytes: usize) -> Option<()> {
+        let rest = self.room.checked_sub(bytes);
+        *self.room = rest.unwrap_or(0);
+        rest.map(|_| ())
+    }
+}
 
 /// One typeface of a font file. Measures are in font units, with y upwards.
 #[derive(Debug)]
@@ -100,36 +177,56 @@ pub(crate) struct Font {
     long_offsets: bool,
     cmap: Option<Cmap>,
     cff: Option<Cff>,
-    outlines: Vec<OnceLock<Box<Chunk>>>,
+    outlines: RwLock<Vec<OnceLock<Box<Chunk>>>>,
+    reading: Arc<Reading>,
     /// The rules of `GSUB` and `GPOS`.
-    lookups: [Lookups; 2],
+    lookups: [Arc<Lookups>; 2],
 }
 
 impl Font {
     /// Reads all typefaces of a file, which can be a collection. Variable fonts
     /// have several forms.
-    pub(crate) fn load(data: &[u8]) -> Vec<Self> {
-        let data: Arc<[u8]> = data.into();
+    ///
+    /// The number is how many bytes may be looked at or stored. It gets lower.
+    pub(crate) fn load(data: &[u8], room: &mut usize, reading: &Arc<Reading>) -> Vec<Self> {
+        let mut loader = Loader {
+            effort: Arc::new(AtomicUsize::new(Lookups::effort(data.len()))),
+            data: data.into(),
+            room,
+            reading,
+            lookups: HashMap::new(),
+        };
         let mut starts = vec![0];
         if data.starts_with(b"ttcf") {
-            let count = u32_at(&data, 8).unwrap_or(0).min(256) as usize;
-            let offsets = (0..count).filter_map(|i| u32_at(&data, 12 + 4 * i));
+            let count = u32_at(data, 8).unwrap_or(0).min(256) as usize;
+            let offsets = (0..count).filter_map(|i| u32_at(data, 12 + 4 * i));
             starts = offsets.map(|offset| offset as usize).collect();
         }
         let mut fonts = Vec::new();
         for start in starts {
-            let Some(mut font) = Self::parse(&data, start) else {
+            let Some(mut font) = Self::parse(&mut loader, start) else {
                 continue;
             };
-            let names = Names::read(font.table(b"name").unwrap_or_default());
+            let table = font.table(b"name").unwrap_or_default();
+            let names = Names::read(table);
+            let size = names.size(table);
+            if loader.take(size).is_none() {
+                break;
+            }
             let Some(fvar) = font.table(b"fvar") else {
                 font.names = names;
                 fonts.push(font);
                 continue;
             };
             let forms = variations::forms(fvar, font.table(b"avar").unwrap_or_default());
-            let form = |form: &Form| Self::parse(&data, start)?.into_form(form, names.clone());
-            fonts.extend(forms.iter().filter_map(form));
+            let forms = forms.iter().filter_map(|form| {
+                let font = Self::parse(&mut loader, start)?;
+                loader.take(size)?;
+                let font = font.into_form(form, names.clone(), &mut loader)?;
+                loader.take(font.names.size(&[]))?;
+                Some(font)
+            });
+            fonts.extend(forms);
             if fonts.len() >= MAX_FONTS {
                 break;
             }
@@ -137,13 +234,14 @@ impl Font {
         fonts
     }
 
-    fn parse(data: &Arc<[u8]>, start: usize) -> Option<Self> {
+    fn parse(loader: &mut Loader, start: usize) -> Option<Self> {
+        let data = &Arc::clone(&loader.data);
         let version = u32_at(data, start)?;
         if ![0x0001_0000, 0x4f54_544f, 0x7472_7565].contains(&version) {
             return None;
         }
-        let count = u16_at(data, start + 4)?;
-        let tables = (0..usize::from(count))
+        let count = usize::from(u16_at(data, start + 4)?).min(MAX_TABLES);
+        let tables: Vec<([u8; 4], usize, usize)> = (0..count)
             .map_while(|i| {
                 let record = slice(data, start + 12 + 16 * i, 16)?;
                 let tag = record[..4].try_into().ok()?;
@@ -151,6 +249,16 @@ impl Font {
                 Some((tag, offset, u32_at(record, 12)? as usize))
             })
             .collect();
+        loader.take(size_of::<Self>() + 32 * tables.len())?;
+        let mut lookups = |is_gpos: bool| {
+            let name = if is_gpos { b"GPOS" } else { b"GSUB" };
+            let table = tables.iter().find(|(tag, ..)| tag == name);
+            let (start, len) = table.map_or((0, 0), |(_, start, len)| (*start, *len));
+            let new = || Arc::new(Lookups::new(Arc::clone(&loader.effort)));
+            let known = loader.lookups.entry((is_gpos, start, len));
+            Arc::clone(known.or_insert_with(new))
+        };
+        let lookups = [false, true].map(&mut lookups);
         let mut font = Self {
             data: Arc::clone(data),
             tables,
@@ -171,10 +279,11 @@ impl Font {
             long_offsets: false,
             cmap: None,
             cff: None,
-            outlines: Vec::new(),
-            lookups: Default::default(),
+            outlines: RwLock::default(),
+            reading: Arc::clone(loader.reading),
+            lookups,
         };
-        font.read_measures()?;
+        font.read_measures(loader)?;
         let charset = font.table(b"OS/2").and_then(|os2| slice(os2, 62, 1));
         let charset = charset.map_or(0, |bytes| bytes[0]);
         font.cmap = font
@@ -182,17 +291,32 @@ impl Font {
             .and_then(|table| Cmap::find(table, charset));
         let cff = font.table(b"CFF2").and_then(Cff::parse_second);
         font.cff = cff.or_else(|| font.table(b"CFF ").and_then(Cff::parse));
-        let chunks = usize::from(font.glyph_count).div_ceil(CHUNK);
-        font.outlines.resize_with(chunks, OnceLock::new);
+        loader.take(font.cff.as_ref().map_or(0, Cff::effort))?;
+        loader.take(font.chunks() * size_of::<OnceLock<Box<Chunk>>>())?;
+        font.forget_outlines();
         Some(font)
     }
 
+    fn chunks(&self) -> usize {
+        usize::from(self.glyph_count).div_ceil(CHUNK)
+    }
+
+    /// Makes room for others. They are read again when they are needed.
+    fn forget_outlines(&self) {
+        let mut outlines = self
+            .outlines
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        outlines.clear();
+        outlines.resize_with(self.chunks(), OnceLock::new);
+    }
+
     /// Turns a variable font with these names into one of its forms.
-    fn into_form(mut self, form: &Form, mut names: Names) -> Option<Self> {
+    fn into_form(mut self, form: &Form, mut names: Names, loader: &mut Loader) -> Option<Self> {
         let is_usual = form.place.iter().all(|place| *place == 0.0);
         if !is_usual {
             self.place.clone_from(&form.place);
-            self.read_measures()?;
+            self.read_measures(loader)?;
             if let Some(weight) = form.weight {
                 self.weight = weight;
                 self.is_bold = weight >= 700;
@@ -219,7 +343,7 @@ impl Font {
         self.names.families(table)
     }
 
-    fn read_measures(&mut self) -> Option<()> {
+    fn read_measures(&mut self, loader: &mut Loader) -> Option<()> {
         let head = self.table(b"head")?;
         let units = f64::from(u16_at(head, 18).filter(|v| *v > 0)?);
         let (y_min, y_max) = (i16_at(head, 38)?, i16_at(head, 42)?);
@@ -228,9 +352,13 @@ impl Font {
         let glyph_count = u16_at(self.table(b"maxp")?, 4)?;
         // In variable fonts, this can change like everything else.
         let mvar = self.table(b"MVAR").filter(|_| !self.place.is_empty());
+        let measures = mvar.and_then(|mvar| Measures::new(mvar, &self.place));
+        if let Some(measures) = &measures {
+            loader.take(measures.effort())?;
+        }
         let measure = |table: &[u8], offset: usize, tag: &[u8; 4]| {
-            let change = mvar.and_then(|mvar| {
-                let change = variations::measure_change(mvar, *tag, &self.place)?;
+            let change = measures.as_ref().and_then(|measures| {
+                let change = measures.change(*tag)?;
                 Some(change.round() as i16)
             });
             Some(i16_at(table, offset)?.saturating_add(change.unwrap_or(0)))
@@ -410,15 +538,23 @@ impl Font {
         self.units_per_em / 64.0
     }
 
-    /// The shape of a glyph, which is only read once.
+    /// The shape of a glyph, which is only read once. It is empty if too much
+    /// was read already.
     pub(crate) fn outline(&self, glyph: u16) -> Arc<Outline> {
         let index = usize::from(glyph);
-        let Some(chunk) = self.outlines.get(index / CHUNK) else {
+        let outlines = self.outlines.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(chunk) = outlines.get(index / CHUNK) else {
             return Arc::default();
         };
         let chunk = chunk.get_or_init(|| Box::new([const { OnceLock::new() }; CHUNK]));
-        let outline = chunk[index % CHUNK].get_or_init(|| {
-            let (path, wider) = self.path(glyph);
+        let place = &chunk[index % CHUNK];
+        if place.get().is_none() && !self.reading.has_time() {
+            return Arc::default();
+        }
+        let outline = place.get_or_init(|| {
+            let mut effort = 0;
+            let (path, wider) = self.path(glyph, &mut effort);
+            self.reading.add(effort, path.segments.len());
             let slope = self.slant(true);
             let slant = |p: Point| Point {
                 x: p.x + p.y * slope,
@@ -429,6 +565,7 @@ impl Font {
             };
             Arc::new(Outline {
                 bounds: [path.bounds(), slanted.bounds()],
+                length: path.length(),
                 path,
                 wider,
                 clockwise: OnceLock::new(),
@@ -438,15 +575,17 @@ impl Font {
     }
 
     /// Reads the outline of a glyph, and says how much wider that makes it.
-    fn path(&self, glyph: u16) -> (Path, f64) {
+    /// About how many points were looked at is added to a number.
+    fn path(&self, glyph: u16, effort: &mut usize) -> (Path, f64) {
         if glyph >= self.glyph_count {
             return Default::default();
         }
         let Some(cff) = &self.cff else {
-            return self.glyf_outline(glyph).unwrap_or_default();
+            return self.glyf_outline(glyph, effort).unwrap_or_default();
         };
         let table = self.table(if cff.is_second() { b"CFF2" } else { b"CFF " });
-        let path = table.and_then(|table| cff.outline(table, glyph, self.changes(Store::Shapes)));
+        let changes = self.changes(Store::Shapes);
+        let path = table.and_then(|table| cff.outline(table, glyph, changes, effort));
         (path.unwrap_or_default(), 0.0)
     }
 }
@@ -502,7 +641,7 @@ fn compare_range<T: Ord>(range: &RangeInclusive<T>, number: &T) -> Ordering {
 
 #[cfg(test)]
 mod tests {
-    use super::sample::{Sample, coverage, far, rules, table, words};
+    use super::sample::{Sample, coverage, far, load, rules, table, words};
     use super::*;
 
     /// A table with numbers at some places.
@@ -532,11 +671,11 @@ mod tests {
 
     #[test]
     fn collections_have_several_fonts() {
-        let fonts = Font::load(&collection(Sample::new("a").data(), 2));
+        let fonts = load(&collection(Sample::new("a").data(), 2));
         assert_eq!(fonts.len(), 2);
         assert!(fonts.iter().all(|font| font.glyph('a') == Some(1)));
-        assert!(Font::load(b"ttcf").is_empty());
-        assert!(Font::load(b"wOF2 and nothing else").is_empty());
+        assert!(load(b"ttcf").is_empty());
+        assert!(load(b"wOF2 and nothing else").is_empty());
     }
 
     #[test]
@@ -548,7 +687,7 @@ mod tests {
             fvar.extend(words(&[256, 0, 401 + i, 0]));
         }
         let font = Sample::new("a").with(b"fvar", fvar).data();
-        let count = |copies: u32| Font::load(&collection(font.clone(), copies)).len();
+        let count = |copies: u32| load(&collection(font.clone(), copies)).len();
         // The form that the outlines have is there as well.
         assert_eq!(count(2), 202);
         assert_eq!(count(200), 1111);
@@ -652,11 +791,11 @@ mod tests {
     #[test]
     fn variable_fonts() {
         let sample = variable("a");
-        let fonts = Font::load(&sample.data());
+        let fonts = load(&sample.data());
         assert_eq!(fonts.len(), 2);
         let numbers = |font: &Font| {
             let edge = font.outline(1).bounds(false).unwrap().max.x;
-            let placed = font.shape(&[], &['a'], &[], options(*b"latn"));
+            let placed = font.shape(&[], &['a'], &[], options(*b"latn"), &mut { usize::MAX });
             let thickness = font.underline.unwrap().1;
             (
                 font.weight,
@@ -674,7 +813,7 @@ mod tests {
         let list = words(&[2, 1, 1, 0, 0, 125]);
         let store = table![1, far(words(&[1, 1, 0, ONE, ONE])), 1, far(list)];
         let hvar = table![1, 0, far(store), 0, 0];
-        let fonts = Font::load(&sample.with(b"HVAR", hvar).data());
+        let fonts = load(&sample.with(b"HVAR", hvar).data());
         assert_eq!(fonts[1].width(1), 1125.0);
     }
 
@@ -767,8 +906,8 @@ mod tests {
                     data[at] = random(256) as u8;
                 }
                 data.truncate(good.len() - random(20) * random(20));
-                for font in Font::load(&data) {
-                    font.shape(&[], &chars, &[], options(*script));
+                for font in load(&data) {
+                    font.shape(&[], &chars, &[], options(*script), &mut { usize::MAX });
                     for glyph in 0..5 {
                         font.outline(glyph);
                         font.height(glyph);

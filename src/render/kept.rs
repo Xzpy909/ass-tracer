@@ -3,19 +3,21 @@
 
 use std::sync::{Arc, OnceLock};
 
-use super::event::{Drawings, Format, Look, Moment, Program, Symbol, faded};
+use super::event::{Format, Look, Moment, Program, Symbol, faded};
 use super::glyphs::{Later, Manner, Pen, STEPS, Shape, Tools, lines_effort};
 use super::layout::{Arrangement, Place};
-use super::overrides::StyleOverrides;
 use super::paint::{Layer, without};
 use super::project::{Local, PRECISION, Turn, rounded};
-use super::runs::{Effects, Layers, Letter, MissingLetter, Run, Slab, Store, View, split_shadow};
+use super::runs::{
+    Cost, Effects, Layers, Letter, MissingLetter, Run, Slab, Store, View, split_shadow,
+};
 use super::scale::Scale;
 use super::text::{Shaped, has_same_glyphs};
 use crate::blur;
 use crate::color::{Color, Conversion, Rgb};
 use crate::drawing::Point;
 use crate::font::FontSet;
+use crate::path::Bounds;
 use crate::raster::{Area, Mask};
 use crate::script::{BorderStyle, Event, Script};
 use crate::tags::{KaraokeKind, Paint};
@@ -30,19 +32,51 @@ const MAX_SIZE: f64 = 32768.0;
 /// Shapes to clip with are made a little larger than needed if the text moves.
 const SPARE: i32 = 64;
 
+/// About how many pixels are painted in a nanosecond.
+const PAINTED: usize = 2;
+
 /// What all events have in common.
 pub(super) struct Shared<'a> {
     pub(super) script: &'a Script,
     pub(super) fonts: &'a mut FontSet,
     pub(super) store: &'a mut Store,
-    pub(super) overrides: &'a StyleOverrides,
     /// For events that are exactly placed, and for the others.
     pub(super) scales: [Scale; 2],
     pub(super) screen: Area,
     /// About how many nanoseconds one event may take.
     pub(super) limit: usize,
+    /// What is left for all events of the picture.
+    pub(super) left: Left,
     /// What to do with colours before they are painted.
     pub(super) colors: Option<Conversion>,
+}
+
+/// How much can still be done for a picture. Times are in nanoseconds.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Left {
+    /// For choosing the letters.
+    pub(super) shaping: usize,
+    /// For making masks.
+    pub(super) drawing: usize,
+    /// For putting them into the picture.
+    pub(super) painting: usize,
+    /// The bytes of all masks.
+    pub(super) memory: usize,
+}
+
+impl Left {
+    /// Uses up some painting and memory, if there is enough of both. If not,
+    /// nothing comes after it.
+    fn take(&mut self, painting: usize, memory: usize) -> bool {
+        let is_enough = self.painting >= painting && self.memory >= memory;
+        if is_enough {
+            self.painting -= painting;
+            self.memory -= memory;
+        } else {
+            (self.painting, self.memory) = (0, 0);
+        }
+        is_enough
+    }
 }
 
 impl Shared<'_> {
@@ -74,6 +108,14 @@ pub(super) struct Kept {
     runs: Vec<KeptRun>,
     /// Whether it might take too long to make all runs.
     is_heavy: bool,
+    /// What it took of [`Left::painting`] and [`Left::memory`].
+    painting: usize,
+    memory: usize,
+    /// Whether some of it has to wait for the next picture, because there was
+    /// too much to do.
+    is_waiting: bool,
+    /// The same for the letters.
+    is_unfinished: bool,
     clip: Option<ClipMask>,
     event_box: Arc<Mask>,
     pub(super) layers: Vec<Layer>,
@@ -158,22 +200,11 @@ enum Progress {
 }
 
 impl Kept {
-    pub(super) fn new(
-        index: usize,
-        event: &Event,
-        shared: &mut Shared,
-        drawings: &mut Drawings,
-    ) -> Self {
+    pub(super) fn new(index: usize, event: &Event, program: Program) -> Self {
         Self {
             index,
             event: event.clone(),
-            program: Program::new(
-                shared.script,
-                event,
-                shared.overrides,
-                shared.fonts,
-                drawings,
-            ),
+            program,
             moment: Moment::default(),
             before: Moment::default(),
             shaped: Shaped::default(),
@@ -183,6 +214,10 @@ impl Kept {
             home: None,
             runs: Vec::new(),
             is_heavy: false,
+            painting: 0,
+            memory: 0,
+            is_waiting: false,
+            is_unfinished: false,
             clip: None,
             event_box: Arc::default(),
             layers: Vec::new(),
@@ -211,7 +246,11 @@ impl Kept {
         };
         if is_first || !has_same_glyphs(new, old) {
             let kerning = shared.script.info.kerning.unwrap_or(false);
-            self.shaped = Shaped::new(&self.program, new, shared.fonts, kerning);
+            let limit = shared.limit.min(shared.left.shaping);
+            let mut left = limit;
+            self.shaped = Shaped::new(&self.program, new, shared.fonts, kerning, &mut left);
+            shared.left.shaping -= limit - left;
+            self.is_unfinished = left == 0 && limit < shared.limit;
             self.stale = Stale::Everything;
         } else if looks(new) != looks(old) {
             self.stale = Stale::Everything;
@@ -264,6 +303,13 @@ impl Kept {
         }
     }
 
+    /// Takes what is needed to show the event again as it was.
+    pub(super) fn stay(&self, left: &mut Left) {
+        if self.stale == Stale::Nothing {
+            left.take(self.painting, self.memory);
+        }
+    }
+
     /// Finds out which masks are needed. Those that are missing become jobs.
     pub(super) fn prepare(&mut self, shared: &mut Shared, jobs: &mut Vec<Job>) {
         if self.stale == Stale::Nothing {
@@ -279,6 +325,19 @@ impl Kept {
         let limits = limits.into_iter().fold(Area::default(), |a, b| a.union(&b));
         let now = shared.store.now();
         let mut effort = self.clip_effort(shared.screen, scale);
+        let mut left = shared.left;
+        // The shape to clip with, and the box behind everything.
+        let has_clip = self.program.shape_clip.is_some();
+        let has_box = self.moment.event_box.is_some();
+        let mut own = 0;
+        if has_clip {
+            own += self.clip_area(scale).intersect(&shared.screen).size();
+            left.drawing = left.drawing.saturating_sub(effort);
+        }
+        if has_box {
+            own += place.area.intersect(&shared.screen).size();
+        }
+        self.is_waiting = !left.take(own / PAINTED, own);
         for kept in &mut self.runs {
             let look = &self.moment.formats[self.arrangement.runs[kept.index].format]
                 .0
@@ -314,21 +373,45 @@ impl Kept {
                     let limits = from_start(limits);
                     kept.run.window(limits, *piece, kept.shadow, whole)
                 };
-                if window(limits).is_none() {
+                let Some(visible) = window(limits) else {
                     continue;
+                };
+                if self.is_waiting {
+                    break;
                 }
                 let Some(window) = window(shared.screen) else {
                     continue;
                 };
                 let view = View { step, window };
                 if self.is_heavy {
-                    effort = effort.saturating_add(kept.run.whole_effort(view));
+                    effort = effort.saturating_add(kept.run.cost(view).time);
                 }
                 if effort > shared.limit {
                     break;
                 }
-                let layers = kept.run.layers(view, now);
-                if layers.get().is_none() {
+                let (layers, is_first) = kept.run.layers(view, now);
+                let is_missing = layers.get().is_none();
+                let cost = if is_first {
+                    kept.run.cost(view)
+                } else {
+                    Cost::default()
+                };
+                let visible = visible.unwrap_or(kept.run.area).size();
+                let visible = visible.min(shared.screen.size());
+                let has_outline = kept.run.effects.has_outline;
+                let count = 1 + usize::from(has_outline) + usize::from(kept.shadow.is_some());
+                let clipped = if has_clip { count * visible } else { 0 };
+                let has_time = !is_missing || left.drawing > cost.time;
+                if !has_time {
+                    left.drawing = 0;
+                }
+                let memory = cost.memory.saturating_add(clipped);
+                if !has_time || !left.take(count * visible / PAINTED, memory) {
+                    self.is_waiting = true;
+                    break;
+                }
+                if is_missing {
+                    left.drawing -= cost.time;
                     jobs.push(Job {
                         run: Arc::clone(&kept.run),
                         view,
@@ -338,6 +421,25 @@ impl Kept {
                 kept.layers.push((*piece, layers));
             }
         }
+        self.painting = shared.left.painting - left.painting;
+        self.memory = shared.left.memory - left.memory;
+        shared.left = left;
+    }
+
+    /// The rectangle around the drawing to clip with.
+    fn clip_area(&self, scale: Scale) -> Area {
+        let bounds = self
+            .program
+            .shape_clip
+            .as_ref()
+            .and_then(|clip| clip.bounds);
+        let corners = bounds.map(|Bounds { min, max }| [min, max]);
+        let place = |p: Point| Point {
+            x: scale.column(p.x),
+            y: scale.down(p.y),
+        };
+        let bounds = corners.and_then(|corners| Bounds::around(corners.map(place)));
+        bounds.map(Area::around).unwrap_or_default()
     }
 
     /// About how many nanoseconds it takes to clip with a drawing.
@@ -363,7 +465,7 @@ impl Kept {
             let look = &self.moment.formats[run.format].0.look;
             self.runs.extend(builder.build(index, look, shared.store));
         }
-        let efforts = self.runs.iter().map(|kept| kept.run.most);
+        let efforts = self.runs.iter().map(|kept| kept.run.most.time);
         let clip = self.clip_effort(shared.screen, scale);
         self.is_heavy = efforts.fold(clip, usize::saturating_add) > shared.limit;
     }
@@ -401,7 +503,13 @@ impl Kept {
         if self.stale == Stale::Nothing {
             return false;
         }
-        self.stale = Stale::Nothing;
+        self.stale = if self.is_unfinished {
+            Stale::Everything
+        } else if self.is_waiting {
+            Stale::Layers
+        } else {
+            Stale::Nothing
+        };
         let scale = self.scale(shared);
         let time = (time - self.event.start) as f64;
         let mut place = self.place;
@@ -574,6 +682,9 @@ impl Kept {
         let Some((by, color)) = self.moment.event_box else {
             return;
         };
+        if self.is_waiting {
+            return;
+        }
         let room = |v: f64| v.max(0.0).round() as i32;
         let area = place
             .area

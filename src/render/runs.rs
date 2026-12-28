@@ -1,7 +1,7 @@
 //! Letters that are drawn together, with everything around them: outline,
 //! boxes, lines, blur and shadow.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use super::glyphs::{ENDLESS, Later, Manner, Masks, Pen, STEPS, Shape, Tools, bits};
@@ -42,7 +42,7 @@ pub(super) struct Run {
     pub(super) effects: Effects,
     /// The pixels that it can touch before it is made soft, wherever in a
     /// pixel it starts.
-    area: Area,
+    pub(super) area: Area,
     /// Parts of the screen that are made one by one, because most of the area
     /// is empty. Together they are everything.
     pub(super) pieces: Vec<Area>,
@@ -51,9 +51,25 @@ pub(super) struct Run {
     /// Whether outlines are so wide that it is faster to draw those of all
     /// letters at once.
     is_crowded: bool,
-    /// About how many nanoseconds it takes to make it as a whole.
-    pub(super) most: usize,
+    /// What it takes to make it as a whole.
+    pub(super) most: Cost,
     made: Mutex<Vec<Made>>,
+}
+
+/// What it takes to make masks, estimated from the size of everything.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Cost {
+    /// Nanoseconds.
+    pub(super) time: usize,
+    /// Bytes for the masks, and for those of the letters.
+    pub(super) memory: usize,
+}
+
+impl Cost {
+    /// Whether it is worth finding out what a part of a run takes.
+    fn is_high(self) -> bool {
+        self.time > 1 << 20 || self.memory > 1 << 22
+    }
 }
 
 /// What there is around the letters of a run. Everything is in pixels.
@@ -294,7 +310,7 @@ impl Run {
             }
         }
         self.pieces = self.cut().unwrap_or_else(|| vec![ENDLESS]);
-        self.most = self.whole_effort(View::default());
+        self.most = self.whole_cost(View::default());
     }
 
     /// Cuts a long line that stands at an angle into pieces that are less
@@ -395,12 +411,13 @@ impl Run {
     }
 
     /// The masks that are wanted. They still have to be made if nobody needed
-    /// them before.
-    pub(super) fn layers(&self, view: View, now: u64) -> Later<Layers> {
+    /// them before. The flag says whether nobody has asked for them yet since
+    /// the last picture.
+    pub(super) fn layers(&self, view: View, now: u64) -> (Later<Layers>, bool) {
         let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(made) = made.iter_mut().find(|made| made.view == view) {
-            made.used = now;
-            return Arc::clone(&made.layers);
+            let is_first = std::mem::replace(&mut made.used, now) != now;
+            return (Arc::clone(&made.layers), is_first);
         }
         let (x, y) = self.softness;
         let size = view.window.unwrap_or(self.area).grown(x, y).size();
@@ -422,7 +439,7 @@ impl Run {
             layers: Arc::clone(&layers),
             used: now,
         });
-        layers
+        (layers, true)
     }
 
     /// The letters that a view needs and that are kept for others, with the
@@ -464,28 +481,55 @@ impl Run {
         size / 4 + if is_soft { size } else { 0 } + edges + outlines
     }
 
-    /// The same with all letters, whether they are still missing or not. This
-    /// is made for large things and does not have to be exact.
-    pub(super) fn whole_effort(&self, view: View) -> usize {
+    /// What it takes with all letters, whether they are still missing or not.
+    /// It is only exact for large things.
+    pub(super) fn cost(&self, view: View) -> Cost {
+        if view.window.is_some() && self.most.is_high() {
+            self.whole_cost(view)
+        } else {
+            self.most
+        }
+    }
+
+    fn whole_cost(&self, view: View) -> Cost {
         let window = view.window.unwrap_or(self.area);
         let around = window.width() + window.height();
         // The edge of an outline is twice as long.
         let (masks, edges) = if self.effects.has_outline {
-            (2, 3)
+            (2, 3usize)
         } else {
             (1, 1)
         };
-        let letters = self.letters.iter().map(|letter| {
-            let (pixel, _) = letter.start(view);
+        let (x, y) = self.softness;
+        let has_shadow = self.effects.shadow != (0, 0);
+        let own = 2 * masks - 1 + usize::from(has_shadow);
+        let mut cost = Cost {
+            time: self.effort(view),
+            memory: own.saturating_mul(window.grown(x, y).size()),
+        };
+        // Most of the time, few letters count, or none at all.
+        let mut slow = HashSet::new();
+        let mut last = None;
+        for letter in &self.letters {
+            let (pixel, step) = letter.start(view);
             let visible = letter.area.moved(pixel.0, pixel.1).intersect(&window);
-            let lines = letter.pen.effort(&letter.shape, around);
             if visible.is_empty() {
-                0
-            } else {
-                10_000 + masks * visible.size() + edges * lines
+                continue;
             }
-        });
-        letters.fold(self.effort(view), usize::saturating_add)
+            let own = (letter.pen.number, letter.shape.number(), step);
+            let is_new = last.replace(own) != Some(own);
+            let is_large = letter.area.size() > LARGE_LETTER;
+            if is_new || is_large {
+                cost.memory = cost.memory.saturating_add(masks * visible.size());
+            }
+            let mut time = 10_000 + masks * visible.size();
+            let lines = letter.pen.effort(&letter.shape, around);
+            if lines > 0 && (is_large || slow.insert(own)) {
+                time = time.saturating_add(edges.saturating_mul(lines));
+            }
+            cost.time = cost.time.saturating_add(time);
+        }
+        cost
     }
 
     /// Makes the masks.
@@ -624,11 +668,16 @@ impl Run {
     fn surround(&self, window: Area, parts: &[Part], view: View, tools: &mut Tools) -> Mask {
         let mut around = std::mem::take(&mut tools.around);
         around.iter_mut().for_each(Polygons::clear);
+        let is_small = |letter: &Letter| letter.area.size() <= LARGE_LETTER;
+        // Both kinds are in the same order as the letters.
+        let first_large = parts.partition_point(|part| is_small(part.letter));
+        let (small, large) = parts.split_at(first_large);
+        let mut kinds = [large, small].map(|parts| parts.iter().peekable());
         for letter in &self.letters {
             // Those outside of the window can still have a part of their
             // outline in it.
-            let same = |part: &&Part| std::ptr::eq(part.letter, letter);
-            let part = parts.iter().find(same);
+            let kind = &mut kinds[usize::from(is_small(letter))];
+            let part = kind.next_if(|part| std::ptr::eq(part.letter, letter));
             let clockwise = part.and_then(|part| part.masks.clockwise);
             let at = Point {
                 x: f64::from(letter.x + view.step.0) / f64::from(STEPS),

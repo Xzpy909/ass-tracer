@@ -7,9 +7,17 @@ use crate::drawing::Point;
 
 /// The most forms that are used of one font.
 const MAX_FORMS: usize = 256;
-/// Limit for broken or hostile fonts: the most points of a glyph with changes,
-/// all lists of them together.
+/// Limits for broken or hostile fonts: the most points of a glyph with changes,
+/// all lists of them together, and the most axes and regions.
 const MAX_POINTS: usize = 1 << 18;
+const MAX_AXES: usize = 128;
+const MAX_REGIONS: usize = 4096;
+
+/// The same for features that some forms have: how many forms are told apart,
+/// by how many conditions, and how many features are different.
+const MAX_VARIANTS: usize = 256;
+const MAX_CONDITIONS: usize = 16;
+const MAX_OTHERS: usize = 256;
 
 /// How many points come after those of a glyph. They stand for its width and
 /// height.
@@ -54,7 +62,7 @@ pub(super) fn forms(fvar: &[u8], avar: &[u8]) -> Vec<Form> {
 
 fn read_forms(fvar: &[u8], avar: &[u8]) -> Option<Vec<Form>> {
     let start = usize::from(u16_at(fvar, 4)?);
-    let count = usize::from(u16_at(fvar, 8)?);
+    let count = Some(usize::from(u16_at(fvar, 8)?)).filter(|count| *count <= MAX_AXES)?;
     let size = usize::from(u16_at(fvar, 10)?);
     let axes: Vec<Axis> = (0..count)
         .map(|i| {
@@ -202,8 +210,9 @@ fn share(place: &[f64], region: impl Iterator<Item = Option<[f64; 3]>>) -> f64 {
 /// How much the changes in each region of a table with lists of changes count.
 pub(super) fn shares(table: &[u8], place: &[f64]) -> Option<Vec<f64>> {
     let regions = table.get(u32_at(table, 2)? as usize..)?;
-    let axes = usize::from(u16_at(regions, 0)?);
-    let shares = (0..usize::from(u16_at(regions, 2)?)).map(|region| {
+    let axes = Some(usize::from(u16_at(regions, 0)?)).filter(|axes| *axes <= MAX_AXES)?;
+    let count = usize::from(u16_at(regions, 2)?).min(MAX_REGIONS);
+    let shares = (0..count).map(|region| {
         let axis = |axis: usize| {
             let start = 4 + 6 * (region * axes + axis);
             let number = |i: usize| fraction(regions, start + 2 * i);
@@ -305,27 +314,55 @@ pub(super) fn width_change(hvar: &[u8], glyph: u16, changes: Changes) -> Option<
     changes.get((number >> bits) as u16, (number & ((1 << bits) - 1)) as u16)
 }
 
-/// By how much a measure of the whole font changes, from the table `MVAR`.
-pub(super) fn measure_change(mvar: &[u8], tag: [u8; 4], place: &[f64]) -> Option<f64> {
-    let table = mvar.get(usize::from(u16_at(mvar, 10)?)..)?;
-    let shares = shares(table, place)?;
-    let size = usize::from(u16_at(mvar, 6)?);
-    let mut records = (0..usize::from(u16_at(mvar, 8)?)).map_while(|i| mvar.get(12 + i * size..));
-    let record = records.find(|record| record.starts_with(&tag))?;
-    Changes::new(table, &shares).get(u16_at(record, 4)?, u16_at(record, 6)?)
+/// How the measures of the whole font change, from the table `MVAR`.
+pub(super) struct Measures<'a> {
+    mvar: &'a [u8],
+    changes: &'a [u8],
+    shares: Vec<f64>,
+}
+
+impl<'a> Measures<'a> {
+    pub(super) fn new(mvar: &'a [u8], place: &[f64]) -> Option<Self> {
+        let changes = mvar.get(usize::from(u16_at(mvar, 10)?)..)?;
+        Some(Self {
+            mvar,
+            changes,
+            shares: shares(changes, place)?,
+        })
+    }
+
+    /// About how many bytes are looked at to find all of them, at most.
+    pub(super) fn effort(&self) -> usize {
+        let records = u16_at(self.mvar, 8).unwrap_or(0);
+        6 * MAX_AXES * self.shares.len() + 16 * usize::from(records)
+    }
+
+    /// By how much one of them changes.
+    pub(super) fn change(&self, tag: [u8; 4]) -> Option<f64> {
+        let mvar = self.mvar;
+        let size = usize::from(u16_at(mvar, 6)?);
+        let count = usize::from(u16_at(mvar, 8)?);
+        let mut records = (0..count).map_while(|i| mvar.get(12 + i * size..));
+        let record = records.find(|record| record.starts_with(&tag))?;
+        let changes = Changes::new(self.changes, &self.shares);
+        changes.get(u16_at(record, 4)?, u16_at(record, 6)?)
+    }
 }
 
 /// By how much the points of a glyph move, from the table `gvar`. The last
 /// four are not a part of it. Points between two others go along with them, if
 /// the ends of the contours are known.
+///
+/// `effort` counts what is done for a glyph with all of its parts.
 pub(super) fn point_changes(
     gvar: &[u8],
     glyph: u16,
     place: &[f64],
     points: &[Point],
     ends: &[usize],
+    effort: &mut usize,
 ) -> Option<Vec<Point>> {
-    let axes = usize::from(u16_at(gvar, 4)?);
+    let axes = Some(usize::from(u16_at(gvar, 4)?)).filter(|axes| *axes <= MAX_AXES)?;
     let peaks = gvar.get(u32_at(gvar, 8)? as usize..)?;
     if glyph >= u16_at(gvar, 12)? {
         return None;
@@ -347,7 +384,6 @@ pub(super) fn point_changes(
         shared = point_numbers(data, &mut body)?;
     }
     let mut sum = vec![Point::default(); points.len()];
-    let mut effort = 0;
     let mut header = 4;
     for _ in 0..count & 0x0fff {
         let size = usize::from(u16_at(data, header)?);
@@ -377,6 +413,7 @@ pub(super) fn point_changes(
         let share = share(place, region);
         let mut at = body;
         body += size;
+        *effort += 1 + axes / 8;
         if share == 0.0 {
             continue;
         }
@@ -387,11 +424,11 @@ pub(super) fn point_changes(
         } else {
             &shared
         };
-        effort += points.len();
-        if effort > MAX_POINTS {
+        let count = numbers.as_ref().map_or(points.len(), Vec::len);
+        *effort += points.len() + count;
+        if *effort > 2 * MAX_POINTS {
             break;
         }
-        let count = numbers.as_ref().map_or(points.len(), Vec::len);
         let xs = numbers_of(data, &mut at, count)?;
         let ys = numbers_of(data, &mut at, count)?;
         let changes = xs.into_iter().zip(ys).map(|(x, y)| Point { x, y });
@@ -528,7 +565,9 @@ pub(super) fn other_features<'a>(table: &'a [u8], place: &[f64]) -> Option<Vec<(
     };
     let variants = part(table, 10)?;
     let applies = |conditions: &'a [u8]| {
-        (0..usize::from(u16_at(conditions, 0)?)).try_for_each(|i| {
+        let count = usize::from(u16_at(conditions, 0)?);
+        let count = Some(count).filter(|count| *count <= MAX_CONDITIONS)?;
+        (0..count).try_for_each(|i| {
             let condition = part(conditions, 2 + 4 * i)?;
             let axis = usize::from(u16_at(condition, 2)?);
             let at = place.get(axis).copied().unwrap_or(0.0);
@@ -536,13 +575,14 @@ pub(super) fn other_features<'a>(table: &'a [u8], place: &[f64]) -> Option<Vec<(
             (u16_at(condition, 0)? == 1 && range.contains(&at)).then_some(())
         })
     };
-    let count = u32_at(variants, 4)?.min(4096) as usize;
+    let count = (u32_at(variants, 4)? as usize).min(MAX_VARIANTS);
     let record = (0..count).map(|i| 8 + 8 * i).find(|record| {
         // Without conditions, it always applies.
         part(variants, *record).is_none_or(|conditions| applies(conditions).is_some())
     })?;
     let others = part(variants, record + 4)?;
-    let features = (0..usize::from(u16_at(others, 4)?)).map_while(|i| {
+    let count = usize::from(u16_at(others, 4)?).min(MAX_OTHERS);
+    let features = (0..count).map_while(|i| {
         let record = 6 + 6 * i;
         Some((u16_at(others, record)?, part(others, record + 2)?))
     });
@@ -672,7 +712,7 @@ mod tests {
         assert_eq!([0, 1, 2, 9].map(width), [-300.0, 300.0, 70000.0, 70000.0]);
 
         let measures = table![1, 0, 0, 8, 2, lists(), b"hasc", 0, 1, b"undo", 0, 0];
-        let change = |tag: &[u8; 4], place: f64| measure_change(&measures, *tag, &[place]);
+        let change = |tag: &[u8; 4], place: f64| Measures::new(&measures, &[place])?.change(*tag);
         assert_eq!(change(b"undo", 1.0), Some(300.0));
         assert_eq!(change(b"hasc", 0.5), Some(-150.0));
         assert_eq!(change(b"hdsc", 1.0), None);
@@ -701,7 +741,7 @@ mod tests {
         let mut square: Vec<Point> = square.iter().map(|[x, y]| Point { x: *x, y: *y }).collect();
         square.extend([Point::default(); EXTRA_POINTS]);
         let moves = |gvar: &[u8], place: f64| -> Vec<(f64, f64)> {
-            let moves = point_changes(gvar, 0, &[place], &square, &[4]).unwrap();
+            let moves = point_changes(gvar, 0, &[place], &square, &[4], &mut 0).unwrap();
             moves.iter().map(|p| (p.x, p.y)).collect()
         };
         // All of them: the numbers have one or two bytes, or are all zero.
@@ -713,7 +753,7 @@ mod tests {
         assert_eq!(moves(&all, 1.0), expected);
         assert_eq!(moves(&all, 0.5), expected.map(|(x, y)| (x / 2.0, y)));
         assert_eq!(moves(&all, -1.0), [(0.0, 0.0); 9]);
-        assert!(point_changes(&all, 1, &[1.0], &square, &[4]).is_none());
+        assert!(point_changes(&all, 1, &[1.0], &square, &[4], &mut 0).is_none());
 
         // Only the first and the fourth one. The others go along.
         let numbers: [u8; 4] = [2, 1, 0, 3];

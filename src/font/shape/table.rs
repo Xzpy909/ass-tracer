@@ -14,12 +14,16 @@ use crate::font::{compare_range, search};
 const STEPS: usize = 50_000;
 const STEPS_PER_CHARACTER: usize = 10_000;
 const MAX_STEPS: usize = 1_000_000;
+/// About how many nanoseconds a step takes.
+const STEP: usize = 20;
 const MAX_DEPTH: u8 = 16;
 /// The most features of one script, and lookups of one feature.
 const MAX_FEATURES: usize = 1024;
 const MAX_LOOKUPS: usize = 4096;
 /// The longest sequence that a rule can look for.
 const MAX_LENGTH: usize = 64;
+/// How far a letter can be from its marks.
+const MAX_MARKS: usize = 256;
 /// How many times longer the text can get.
 const MAX_GROWTH: usize = 16;
 
@@ -261,7 +265,10 @@ impl<'a> Buffer<'a> {
         if a.0 == 0 || a.1 == 0 {
             return b.0 == 0 || b.1 == 0 || b.0 == a.0;
         }
-        let mut same = (0..first).rev().take_while(|i| part(*i).0 == a.0);
+        let mut same = (0..first)
+            .rev()
+            .take(MAX_MARKS)
+            .take_while(|i| part(*i).0 == a.0);
         a == b
             || same
                 .find(|i| part(*i).1 == 0)
@@ -325,8 +332,9 @@ pub(super) struct Layout<'a> {
     changes: Option<Changes<'a>>,
     /// How long the text was before the current lookup.
     length: usize,
-    /// How much can still be done.
+    /// How much can still be done, and how much was done.
     steps: usize,
+    used_steps: usize,
     random: u32,
 }
 
@@ -369,7 +377,8 @@ impl<'a> Sequence<'a> {
 
 impl<'a> Layout<'a> {
     /// The place is the one of a form of a variable font. The length of the
-    /// text decides how much can be done.
+    /// text decides how much can be done, and so does the time that is left in
+    /// nanoseconds.
     pub(super) fn new(
         table: &'a [u8],
         lookups: &'a Lookups,
@@ -377,6 +386,7 @@ impl<'a> Layout<'a> {
         script: [u8; 4],
         place: &[f64],
         length: usize,
+        left: usize,
     ) -> Self {
         let mut layout = Self {
             table,
@@ -388,11 +398,19 @@ impl<'a> Layout<'a> {
             used: Vec::new(),
             changes: None,
             length,
-            steps: (STEPS + STEPS_PER_CHARACTER * length).min(MAX_STEPS),
+            steps: 0,
+            used_steps: 0,
             random: 1,
         };
+        let steps = (STEPS + STEPS_PER_CHARACTER * length).min(MAX_STEPS);
+        layout.steps = steps.min(left / STEP);
         let _ = layout.find_features(script, place);
         layout
+    }
+
+    /// About how many nanoseconds it took so far.
+    pub(super) fn effort(&self) -> usize {
+        STEP * self.used_steps
     }
 
     /// The same for places that change in a variable font.
@@ -409,8 +427,15 @@ impl<'a> Layout<'a> {
 
     /// Counts what is done, so that it ends at some point.
     pub(super) fn step(&mut self) -> Option<()> {
-        self.steps = self.steps.checked_sub(1)?;
-        Some(())
+        self.steps(1)
+    }
+
+    /// The same for something that takes as long as several steps.
+    pub(super) fn steps(&mut self, count: usize) -> Option<()> {
+        let rest = self.steps.checked_sub(count);
+        self.used_steps += count.min(self.steps);
+        self.steps = rest.unwrap_or(0);
+        rest.map(|_| ())
     }
 
     /// A number that is hard to guess, but always the same for the same text.
@@ -442,6 +467,8 @@ impl<'a> Layout<'a> {
         let all = part(self.table, 6)?;
         // Some features are different in some forms of a variable font.
         let others = variations::other_features(self.table, place).unwrap_or_default();
+        let count = usize::from(u16_at(system, 4)?).min(MAX_FEATURES);
+        self.steps(count * (1 + others.len() / 16))?;
         let feature = |index: u16| {
             let record = 2 + 6 * usize::from(index);
             let tag = slice(all, record, 4)?.try_into().ok()?;
@@ -455,7 +482,6 @@ impl<'a> Layout<'a> {
         {
             self.features.push((*b"rlig", table));
         }
-        let count = usize::from(u16_at(system, 4)?).min(MAX_FEATURES);
         let indices = (0..count).map_while(|i| u16_at(system, 6 + 2 * i));
         self.features.extend(indices.filter_map(feature));
         Some(())
@@ -494,12 +520,18 @@ impl<'a> Layout<'a> {
     pub(super) fn apply_features(&mut self, buffer: &mut Buffer, features: &[Feature]) {
         let mut found: Vec<(u16, Scope)> = Vec::new();
         for (flags, tag) in features {
+            if self.steps(self.features.len() / 32).is_none() {
+                return;
+            }
             let is_marked = flags & MARKED != 0;
             let scope = Scope {
                 features: if is_marked { bit(tag) } else { ALWAYS },
                 flags: *flags,
             };
             found.extend(self.lookups(tag).map(|lookup| (lookup, scope)));
+        }
+        if self.steps(found.len()).is_none() {
+            return;
         }
         found.sort_by_key(|(index, _)| *index);
         // The same rules can be used by several features.
@@ -531,6 +563,7 @@ impl<'a> Layout<'a> {
         let lookup = self.lookup(index)?;
         let filter = self.filter(lookup, scope);
         self.length = buffer.glyphs.len();
+        self.steps(self.length / 16)?;
         let is_wanted = |buffer: &Buffer, i: usize| {
             let glyph = &buffer.glyphs[i];
             lookup.starts.may_have(glyph.id)
@@ -665,12 +698,18 @@ impl<'a> Layout<'a> {
         let covered = |table: &[u8]| coverage(part(table, 2)?, *first);
         lookup.subtables.iter().any(|subtable| {
             let table = self.table.get(subtable.at..).unwrap_or_default();
+            if self.step().is_none() {
+                return false;
+            }
             match subtable.kind {
                 1..=3 | 8 => rest.is_empty() && covered(table).is_some(),
                 4 => covered(table)
                     .and_then(|index| part(table, 6 + 2 * index))
                     .is_some_and(|set| {
-                        ligatures(set).any(|(_, parts)| parts.iter().eq(rest.iter().copied()))
+                        let count = u16_at(set, 0).unwrap_or(0);
+                        self.steps(usize::from(count) / 2).is_some()
+                            && ligatures(set)
+                                .any(|(_, parts)| parts.iter().eq(rest.iter().copied()))
                     }),
                 kind @ (5 | 6) => self
                     .sequences(table, kind == 6, *first, |_, sequence, matchers| {

@@ -3,6 +3,9 @@
 use super::reader::{slice, u16_at, u32_at};
 use super::{compare_range, search};
 
+/// Limit for broken or hostile fonts: the most tables to choose from.
+const MAX_CHOICES: usize = 256;
+
 /// Which characters a font has.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Cmap {
@@ -29,7 +32,7 @@ impl Cmap {
     /// Chooses the best table, like Windows if there is one for it. The number
     /// for the kind of the characters comes from the table `OS/2`.
     pub(super) fn find(table: &[u8], charset: u8) -> Option<Self> {
-        let count = usize::from(u16_at(table, 2)?);
+        let count = usize::from(u16_at(table, 2)?).min(MAX_CHOICES);
         let mut best: Option<(u8, usize)> = None;
         let mut variants = None;
         for i in 0..count {

@@ -2,21 +2,19 @@
 //! per font, together with a rough idea of the glyphs that they are about:
 //! most rules have nothing to do with most text.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
 
 use super::table::{part, range};
 use crate::font::reader::{u16_at, u32_at};
 
-/// Limit for broken or hostile fonts: how many subtables and parts of their
-/// lists of glyphs are read.
-const MAX_EFFORT: usize = 1 << 18;
-
 /// The lookups of a table, by number.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(in crate::font) struct Lookups {
     list: OnceLock<Vec<OnceLock<Lookup>>>,
-    effort: AtomicUsize,
+    /// How many subtables and parts of their lists of glyphs can still be
+    /// read, for all tables of a file.
+    effort: Arc<AtomicUsize>,
 }
 
 /// A list of rules that are tried one after the other.
@@ -68,11 +66,26 @@ impl Digest {
 }
 
 impl Lookups {
+    pub(in crate::font) fn new(effort: Arc<AtomicUsize>) -> Self {
+        Self {
+            list: OnceLock::new(),
+            effort,
+        }
+    }
+
+    /// A limit for broken or hostile fonts, by the size of the file. Without
+    /// parts that are used again and again, much less is enough.
+    pub(in crate::font) fn effort(size: usize) -> usize {
+        size.saturating_add(1 << 14)
+    }
+
     pub(super) fn get(&self, table: &[u8], is_gpos: bool, index: u16) -> Option<&Lookup> {
         let list = self.list.get_or_init(|| {
             let list = part(table, 8).unwrap_or_default();
-            let count = u16_at(list, 0).unwrap_or(0);
-            (0..count).map(|_| OnceLock::new()).collect()
+            let count = usize::from(u16_at(list, 0).unwrap_or(0));
+            (0..count.min(list.len() / 2))
+                .map(|_| OnceLock::new())
+                .collect()
         });
         let lookup = list.get(usize::from(index))?;
         Some(lookup.get_or_init(|| self.read(table, is_gpos, index).unwrap_or_default()))
@@ -80,7 +93,10 @@ impl Lookups {
 
     /// Whether there is time to read more.
     fn has_time(&self, effort: usize) -> bool {
-        self.effort.fetch_add(effort, Ordering::Relaxed) < MAX_EFFORT
+        // Several threads at once can make it a little less exact.
+        let rest = self.effort.load(Relaxed).checked_sub(effort);
+        self.effort.store(rest.unwrap_or(0), Relaxed);
+        rest.is_some()
     }
 
     fn read(&self, table: &[u8], is_gpos: bool, index: u16) -> Option<Lookup> {

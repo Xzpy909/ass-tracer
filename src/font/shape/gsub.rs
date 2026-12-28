@@ -28,6 +28,7 @@ impl Layout<'_> {
             },
             2 => {
                 let (new, _) = counted(part(table, 6 + 2 * index)?, 0, 0)?;
+                self.steps((buffer.glyphs.len() - i) / 8)?;
                 return multiply(buffer, i, new);
             }
             // There is a choice.
@@ -42,13 +43,16 @@ impl Layout<'_> {
             }
             4 => {
                 let matches = |id: u16, number: u16| id == number;
-                let mut rules = ligatures(part(table, 6 + 2 * index)?);
+                let set = part(table, 6 + 2 * index)?;
+                self.steps(usize::from(u16_at(set, 0)?) / 16)?;
+                let mut rules = ligatures(set);
                 let (new, places) = rules.find_map(|(new, parts)| {
                     self.step()?;
                     let places = self.find(filter, buffer, i, parts, &matches, Side::Input)?;
                     Some((new, places))
                 })?;
                 if !places.is_empty() {
+                    self.steps(places.len() * (buffer.glyphs.len() - i) / 8)?;
                     join(buffer, i, &places, new);
                     return Some(i + 1);
                 }

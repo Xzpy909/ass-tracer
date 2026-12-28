@@ -6,6 +6,10 @@ use crate::drawing::Point;
 use crate::font::reader::{i16_at, u16_at};
 use crate::font::search;
 
+/// From this distance on, the way to a letter is not added up for each of its
+/// marks.
+const FAR: usize = 64;
+
 /// Where a glyph goes, compared to the end of the one before it.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Position {
@@ -36,6 +40,8 @@ impl Position {
 
 /// Turns places that are relative to other glyphs into normal ones.
 pub(super) fn follow(positions: &mut [Position], right_to_left: bool) {
+    // The way from the first glyph to the start of each, if one is far away.
+    let mut starts: Vec<f64> = Vec::new();
     let mut path = Vec::new();
     for start in 0..positions.len() {
         let mut i = start;
@@ -52,7 +58,20 @@ pub(super) fn follow(positions: &mut [Position], right_to_left: bool) {
                     let sum = |positions: &[Position]| -> f64 {
                         positions.iter().map(|position| position.advance).sum()
                     };
-                    let between = if right_to_left {
+                    let between = if i - base > FAR {
+                        if starts.is_empty() {
+                            starts.push(0.0);
+                            starts.extend(positions.iter().scan(0.0, |sum, position| {
+                                *sum += position.advance;
+                                Some(*sum)
+                            }));
+                        }
+                        if right_to_left {
+                            starts[i + 1] - starts[base + 1]
+                        } else {
+                            starts[base] - starts[i]
+                        }
+                    } else if right_to_left {
                         sum(&positions[base + 1..=i])
                     } else {
                         -sum(&positions[base..i])
@@ -62,27 +81,6 @@ pub(super) fn follow(positions: &mut [Position], right_to_left: bool) {
                 }
             }
         }
-    }
-}
-
-/// Makes the height of a letter depend on that of a neighbour. If it already
-/// depends on another one, that one depends on this letter from now on.
-fn link_heights(positions: &mut [Position], letter: usize, neighbour: usize, by: f64) {
-    let mut last = letter;
-    let mut y = positions[letter].y;
-    let mut link = positions[letter].link.take();
-    while let Some(Link::Neighbour(other)) = link
-        && other != neighbour
-    {
-        link = positions[other].link.replace(Link::Neighbour(last));
-        y = std::mem::replace(&mut positions[other].y, -y);
-        last = other;
-    }
-    positions[letter].link = Some(Link::Neighbour(neighbour));
-    positions[letter].y = by;
-    if positions[neighbour].link == Some(Link::Neighbour(letter)) {
-        positions[neighbour].link = None;
-        positions[neighbour].y = 0.0;
     }
 }
 
@@ -117,7 +115,9 @@ impl Layout<'_> {
                 Some(i + 1)
             }
             2 => {
-                let next = buffer.next(i, filter)?;
+                let next = buffer.next(i, filter);
+                self.steps((next.unwrap_or(buffer.glyphs.len()) - i) / 16)?;
+                let next = next?;
                 let other = buffer.glyphs[next].id;
                 let values = [u16_at(table, 4)?, u16_at(table, 6)?];
                 let sizes = values.map(size);
@@ -165,7 +165,9 @@ impl Layout<'_> {
     ) -> Option<usize> {
         let records = part(table, 2)?;
         let entry = self.anchor(table, 6 + 4 * index)?;
-        let last = buffer.previous(i, filter)?;
+        let last = buffer.previous(i, filter);
+        self.steps((i - last.unwrap_or(0)) / 16)?;
+        let last = last?;
         let last_index = coverage(records, buffer.glyphs[last].id)?;
         let exit = self.anchor(table, 6 + 4 * last_index + 2)?;
         let positions = &mut buffer.positions;
@@ -182,16 +184,47 @@ impl Layout<'_> {
         }
         // The flag says that the last letter stays on the baseline.
         if filter.flags & 1 != 0 {
-            link_heights(positions, last, i, entry.y - exit.y);
+            self.link_heights(positions, last, i, entry.y - exit.y)?;
         } else {
-            link_heights(positions, i, last, exit.y - entry.y);
+            self.link_heights(positions, i, last, exit.y - entry.y)?;
         }
         Some(i + 1)
     }
 
+    /// Makes the height of a letter depend on that of a neighbour. If it
+    /// already depends on another one, that one depends on this letter from now
+    /// on.
+    fn link_heights(
+        &mut self,
+        positions: &mut [Position],
+        letter: usize,
+        neighbour: usize,
+        by: f64,
+    ) -> Option<()> {
+        let mut last = letter;
+        let mut y = positions[letter].y;
+        let mut link = positions[letter].link.take();
+        let mut count = 0;
+        while let Some(Link::Neighbour(other)) = link
+            && other != neighbour
+        {
+            link = positions[other].link.replace(Link::Neighbour(last));
+            y = std::mem::replace(&mut positions[other].y, -y);
+            last = other;
+            count += 1;
+        }
+        positions[letter].link = Some(Link::Neighbour(neighbour));
+        positions[letter].y = by;
+        if positions[neighbour].link == Some(Link::Neighbour(letter)) {
+            positions[neighbour].link = None;
+            positions[neighbour].y = 0.0;
+        }
+        self.steps(count / 4)
+    }
+
     /// Puts a mark on a letter, on a part of a ligature, or on another mark.
     fn attach(
-        &self,
+        &mut self,
         kind: u16,
         table: &[u8],
         filter: Filter,
@@ -216,25 +249,27 @@ impl Layout<'_> {
             4 => (0..i).rev().find(|base| {
                 is_letter(&glyphs[*base])
                     && (is_first_part(glyphs, *base) || covered(*base).is_some())
-            })?,
-            5 => (0..i).rev().find(|base| is_letter(&glyphs[*base]))?,
-            _ => {
-                let other = buffer.previous(i, filter.for_marks())?;
-                // Marks on different letters of a ligature have nothing to do
-                // with each other, but a mark can be a ligature itself.
-                let glyph = &glyphs[other];
-                let is_ligature = |glyph: &Glyph| glyph.ligature != 0 && glyph.component == 0;
-                let fits = if glyph.ligature == mark.ligature {
-                    glyph.ligature == 0 || glyph.component == mark.component
-                } else {
-                    is_ligature(glyph) || is_ligature(mark)
-                };
-                if glyph.kind != Kind::Mark || !fits {
-                    return None;
-                }
-                other
-            }
+            }),
+            5 => (0..i).rev().find(|base| is_letter(&glyphs[*base])),
+            _ => buffer.previous(i, filter.for_marks()),
         };
+        // Usually, it is close.
+        self.steps((i - base.unwrap_or(0)) / 8)?;
+        let base = base?;
+        if kind == 6 {
+            // Marks on different letters of a ligature have nothing to do with
+            // each other, but a mark can be a ligature itself.
+            let glyph = &glyphs[base];
+            let is_ligature = |glyph: &Glyph| glyph.ligature != 0 && glyph.component == 0;
+            let fits = if glyph.ligature == mark.ligature {
+                glyph.ligature == 0 || glyph.component == mark.component
+            } else {
+                is_ligature(glyph) || is_ligature(mark)
+            };
+            if glyph.kind != Kind::Mark || !fits {
+                return None;
+            }
+        }
         let base_index = covered(base)?;
         let base_anchor = if kind == 5 {
             let ligature = part(bases, 2 + 2 * base_index)?;

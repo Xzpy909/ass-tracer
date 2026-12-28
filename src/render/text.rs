@@ -1,11 +1,19 @@
 //! Choosing fonts and glyphs for the text of an event.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use super::direction::{Direction, scripts};
 use super::event::{Format, Look, Program, Symbol};
 use crate::font::{Font, FontSet, Options, Placed, Wanted, lies_down};
 use crate::unicode;
+
+/// How many characters are turned into glyphs together, at most. No line is
+/// that long.
+const LONGEST: usize = 2048;
+
+/// How much of the text around them is looked at.
+const AROUND: usize = 64;
 
 /// The text of an event as glyphs. All measures are in font units, so sizes
 /// can change without doing this again.
@@ -100,24 +108,29 @@ pub(super) fn has_same_glyphs(a: &[(Format, usize)], b: &[(Format, usize)]) -> b
 
 impl Shaped {
     /// Every format comes with the symbol before which it ends.
+    ///
+    /// `left` is about how many nanoseconds it may take, and gets lower. What
+    /// comes after that has no glyphs.
     pub(super) fn new(
         program: &Program,
         formats: &[(Format, usize)],
         fonts: &mut FontSet,
         kerning: bool,
+        left: &mut usize,
     ) -> Self {
         let symbols = &program.symbols;
         let mut letters: Vec<Shape> = vec![Shape::default(); symbols.len()];
         let mut start = 0;
+        // Letters come again and again.
+        let mut found: HashMap<(Wanted, char), Option<usize>> = HashMap::new();
         for (format, end) in formats {
             let look = &format.look;
-            let order = fonts.order(Wanted {
+            let wanted = Wanted {
                 family: look.family,
                 weight: look.weight,
                 italic: look.italic,
-            });
-            // Letters come again and again.
-            let mut found: Vec<(char, Option<usize>)> = Vec::new();
+            };
+            let order = fonts.order(wanted, left);
             for i in start..*end {
                 letters[i].starts_run = i == start || starts_run(program, i);
                 let Symbol::Char(c) = symbols[i] else {
@@ -129,12 +142,8 @@ impl Shaped {
                 // Line breaks have the height of a space.
                 let c = if c == '\n' { ' ' } else { c };
                 letters[i].font = last.or_else(|| {
-                    if let Some((_, font)) = found.iter().find(|(known, _)| *known == c) {
-                        return *font;
-                    }
-                    let font = fonts.find(&order, c);
-                    found.push((c, font));
-                    font
+                    let find = || fonts.find(&order, c, left);
+                    *found.entry((wanted, c)).or_insert_with(find)
                 });
             }
             start = *end;
@@ -143,7 +152,7 @@ impl Shaped {
             letters,
             ..Self::default()
         };
-        shaped.fill(program, formats, fonts, kerning);
+        shaped.fill(program, formats, fonts, kerning, left);
         shaped
     }
 
@@ -154,6 +163,7 @@ impl Shaped {
         formats: &[(Format, usize)],
         fonts: &FontSet,
         kerning: bool,
+        left: &mut usize,
     ) {
         let text: Vec<char> = program
             .symbols
@@ -178,6 +188,7 @@ impl Shaped {
         for i in 0..text.len() {
             let next = i + 1;
             let ends = next == text.len()
+                || next - start == LONGEST
                 || letters[next].starts_run
                 || text[i] == '\n'
                 || text[next] == '\n'
@@ -220,9 +231,11 @@ impl Shaped {
                 let has_joiner = next < text.len() && !letters[next].starts_run && is_joiner(next);
                 after.end = next + usize::from(has_joiner);
             }
+            before.start = before.start.max(before.end.saturating_sub(AROUND));
+            after.end = after.end.min(after.start + AROUND);
             let (before, after) = (&text[before], &text[after]);
             let font = fonts.get(font);
-            let placed = font.shape(before, &text[range.clone()], after, options);
+            let placed = font.shape(before, &text[range.clone()], after, options, left);
             for group in placed.chunk_by(|a, b| a.cluster == b.cluster) {
                 let Some(letter) = letters[range.clone()].get_mut(group[0].cluster) else {
                     continue;

@@ -79,15 +79,25 @@ pub(super) fn mark_fractions(glyphs: &mut [Glyph], right_to_left: bool) {
 
 /// Puts a dotted circle between vowels that would look like another one.
 pub(super) fn separate_vowels(glyphs: &mut Vec<Glyph>) {
-    for i in (1..glyphs.len()).rev() {
+    let is_separate = |i: usize| {
+        if i == 0 {
+            return false;
+        }
         // The letter ra without its vowel and the vowel i look like another i.
         let is_after_ra = i > 1 && glyphs[i - 2].c == '\u{930}' && glyphs[i - 1].c == '\u{94d}';
-        if (is_after_ra && glyphs[i].c == '\u{907}')
-            || looks_like_other(glyphs[i - 1].c, glyphs[i].c)
-        {
-            let circle = Glyph::new('\u{25cc}', glyphs[i].cluster);
-            glyphs.insert(i, circle);
+        (is_after_ra && glyphs[i].c == '\u{907}') || looks_like_other(glyphs[i - 1].c, glyphs[i].c)
+    };
+    let places: Vec<usize> = (0..glyphs.len()).filter(|i| is_separate(*i)).collect();
+    if places.is_empty() {
+        return;
+    }
+    let mut places = places.into_iter().peekable();
+    let old = std::mem::take(glyphs);
+    for (i, glyph) in old.into_iter().enumerate() {
+        if places.next_if_eq(&i).is_some() {
+            glyphs.push(Glyph::new('\u{25cc}', glyph.cluster));
         }
+        glyphs.push(glyph);
     }
 }
 
