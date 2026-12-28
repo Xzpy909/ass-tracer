@@ -1,0 +1,125 @@
+[Script Info]
+; Moments: 500 1500 2500
+; Numbers, names and drawings that are not written as they should be.
+ScriptType: v4.00+
+PlayResX: 640
+PlayResY: 360
+ScaledBorderAndShadow: yess
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,TeXGyreHeros,20,&H00FFFFFF,&H000000FF,&H00802000,&H80000000,0,0,0,0,100,100,0,0,1,1,2,7,10,10,10,1
+Style: *Sloppy,TeXGyreTermes,22,&H0000FFFF,&H000000FF,&H00000080,&H40008000,1,2,0,0,90,110,1,0,1,3,1,7,10,10,10,1
+Style: Colours,TeXGyreHeros,24,65535,0xFF,-1,&HFFFFFFFFF,0,0,0,0,100,100,0,0,1,2,3,7,0,0,0,1
+Style: Numbers,TeXGyreHeros,-24.5,&HFFFFFF,&HFF,&H0,&H80000000,700,0,0,0,-5,120%,-3,370,1,-2,2,7,0,0,0,1
+Style: Weight,TeXGyreHeros,24,&HFFFFFF,&HFF,&H0,&H80000000,300,0,0,0,100,100,0,0,2,2,2,7,0,0,0,1
+Style: Missing,TeXGyreHeros,24,&HFFFFFF
+Style: Empty,TeXGyreHeros,24,&HFFFFFF,,&H8000,,,,,,,,,,,2
+Style: Box,TeXGyreHeros,24,&HFFFFFF,&HFF,&H800000,&H80000000,0,0,0,0,100,100,0,0,0x3,2,2,7,0,0,0,1
+Style: Place,TeXGyreHeros,24,&HFFFFFF,&HFF,&H800000,&H80000000,0,0,0,0,100,100,0,0,1,2,2,0,0,0,0,1
+Style: Above,TeXGyreHeros,24,&HFFFFFF,&HFF,&H800000,&H80000000,0,0,0,0,100,100,0,0,1,2,2,10,0,0,0,1
+Style: Spaced ,TeXGyreHeros ,24,&HFFFFFF,&HFF,&H800000,&H80000000,0,0,0,0,100,100,0,0,1,2,2,-9,0,0,0,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(8,4)}{\bord3\bord-1}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(134,4)}{\bord5\t(0,1000,\bord-3)}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(260,4)}{\be1.6}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(386,4)}{\be-1}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(512,4)}{\blur-2}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(8,36)}{\shad-3}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(134,36)}{\xshad-3}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(260,36)}{\fs 40}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(386,36)}{\fs+5}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(512,36)}{\fs +20}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(8,68)}{\fs-20}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(134,68)}{\fs(30)}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(260,68)}{\fs30 40}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(386,68)}{\fs3e1}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(512,68)}{\ i1}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(8,100)}{\i1x}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(134,100)}{\u2}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(260,100)}{\b2}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(386,100)}{\b150}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(512,100)}{\c&HFF0000}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(8,132)}{\c&HFF0000FF&}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(134,132)}{\c#0000FF}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(260,132)}{\cFF00}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(386,132)}{\c&h00FF00&}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(512,132)}{\c &H00FF00&}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(8,164)}{\1a&H180&}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(134,164)}{\1a128}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(260,164)}{\alpha-20}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(386,164)}{\t(0,1000,\1a&H1FF&)}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(512,164)}{\fscx-50}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(8,196)}{\fscx50%}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(134,196)}{\fsp-3.5.2}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(260,196)}{\frz+30}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(386,196)}{\frz-.5e1}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(512,196)}{\fax,5}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(8,228)}{\fnMoonforge}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(134,228)}{\fn Liberation Sans}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(260,228)}{\r sloppy}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(386,228)}{\rsloppy}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(512,228)}{\rSloppy \bord}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(8,260)}{\rSloppy\bord2\bord}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(134,260)}{\rSloppy\c&HFF&\c}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(260,260)}{\rSloppy\1a&H80&\1a}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(386,260)}{\t(\rSloppy)}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(512,260)}{\t(0,500,\fs40,\bord4)}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(8,292)}{\t(1e2,9e2,\fscx50)}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(134,292)}{\t(0,1000,2,\fscy50)}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(260,292)}{\t(,\fscy50)}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(386,292)}{\t(1,2,3,4,\fscy50)}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(512,292)}{\t(\fscx50}Sloppy
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(8,324)}{\kf100\k0}Sloppy
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(20,20)\p1}m 0 0 l 30 0 30 20 0 20
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(95,20)\p1}m0 0l30 0 30 20 0 20
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(170,20)\p1}m 0 0 l 30 0 30 20 0
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(245,20)\p1}m 0 0 l 30, 0 30 20
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(320,20)\p1}n 0 0 l 30 0 30 20
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(395,20)\p1}m 0 0 n 5 5 l 30 0 30 20
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(470,20)\p1}m 0 0 30 0 30 20
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(545,20)\p1}l 30 0 30 20 0 20
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(20,60)\p1}m 0 0 b 10 -10 20 -10 30 0 30 20
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(95,60)\p1}m 0 0 s 10 -10 20 -10 30 0 30 20 c
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(170,60)\p1}m 0 0 s 10 -10 20 -10 30 0 p 30 20 0 20 c
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(245,60)\p1}m 0 0 p 30 20 l 30 0
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(320,60)\p1}m 0 0 l 1e1 0 1e1 20
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(395,60)\p1}m 0 0 l 30 0 x 5 5 l 0 20
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(470,60)\p1}M 0 0 L 30 0 30 20
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(545,60)\p1}m 0 0 l 30 0 30 20 {comment}0 20
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(20,110)\clip(0,0,640)}Moonforge
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(170,110)\clip(m 0 0 l 640 0 640 360)}Moonforge
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(320,110)\clip(2,m 0 0 l 640 0 640 360 0 360)}Moonforge
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(470,110)\clip(0,m 0 0 l 640 0 640 360)}Moonforge
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(20,150)\iclip(-1,m 0 0 l 640 0 640 360)}Moonforge
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(170,150)\clip(9,9,1,1)}Moonforge
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(320,150)\clip( 0 , 0 , 640.9 , 100 )}Moonforge
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(20,200)}a{b}c{
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(170,200)}a}b{c
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(320,200)}\{a\}\\N\x
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(470,200)}a\hb\nc\N\Nd
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(20,250)}  a  \N  b  
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(170,250)}{}{\}a{\\i1}b
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(320,250)}{\i1
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(470,250)}a{\N}b{ \b1 c}d
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(20,300)}a	b
+Dialogue: 0,0:00:02.00,0:00:03.00,Colours,,0,0,0,,{\pos(100,60)}Colours
+Dialogue: 0,0:00:02.00,0:00:03.00,Numbers,,0,0,0,,{\pos(300,60)}Numbers
+Dialogue: 0,0:00:02.00,0:00:03.00,Weight,,0,0,0,,{\pos(500,60)}Weight
+Dialogue: 0,0:00:02.00,0:00:03.00,Missing,,0,0,0,,{\pos(100,110)}Missing
+Dialogue: 0,0:00:02.00,0:00:03.00,Empty,,0,0,0,,{\pos(300,110)}Empty
+Dialogue: 0,0:00:02.00,0:00:03.00,Box,,0,0,0,,{\pos(500,110)}Box
+Dialogue: 0,0:00:02.00,0:00:03.00,Place,,0,0,0,,{\pos(100,160)}Place
+Dialogue: 0,0:00:02.00,0:00:03.00,Above,,0,0,0,,{\pos(300,160)}Above
+Dialogue: 0,0:00:02.00,0:00:03.00,Spaced ,,0,0,0,,{\pos(500,160)}Spaced 
+Dialogue: 0,0:00:02.00,0:00:03.00,*Sloppy,,0,0,0,,{\pos(20,220)}Name 0
+Dialogue: 0,0:00:02.00,0:00:03.00,sloppy,,0,0,0,,{\pos(170,220)}Name 1
+Dialogue: 0,0:00:02.00,0:00:03.00,Sloppy ,,0,0,0,,{\pos(320,220)}Name 2
+Dialogue: 0,0:00:02.00,0:00:03.00, Sloppy,,0,0,0,,{\pos(470,220)}Name 3
+Dialogue: 0,0:00:02.00,0:00:03.00,,,0,0,0,,{\pos(20,260)}Name 4
+Dialogue: 0,0:00:02.00,0:00:03.00,DEFAULT,,0,0,0,,{\pos(170,260)}Name 5
+Dialogue: 0,0:00:02.00,0:00:03.00,**Default,,0,0,0,,{\pos(320,260)}Name 6
+Dialogue: 0,0:00:02.00,0:00:03.00,Spaced,,0,0,0,,{\pos(470,260)}Name 7
+Dialogue: 0,0:00:02.00,0:00:03.00x,Default,,0x14,0,&H14,,{\an3}Margins, commas

@@ -1,0 +1,21 @@
+[Script Info]
+; Moments: 500
+; Options: video=480,320
+; A script without a type, with fields and sections of its own.
+PlayResX: 640
+PlayResY: 360
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Outline, Shadow, Alignment, MarginV
+Style: Default,TeXGyreHeros,40,&H00FFFFFF,&H00802000,&H80000000,3,4,5,20
+[sighs] This is not a section.
+Style: Box,TeXGyreHeros,30,&H00FFFFFF,&H00802000,&H80000000,3,4,8,20
+
+[EVENTS] of the day
+Format: Start, End, Style, Actor, Effect, Text
+Dialogue: 0:00:00.00,0:00:01.00,Default,Whiplash,,{\blur2}Outlines, blur{\frx40\fry-20\fax0.2} and turns
+[laughs] Neither is this.
+Dialogue: 0:00:00.00,0:00:01.00,Box,,Banner;2,{\be1}Moving
+Dialogue: 0:00:00.00,0:00:01.00,Box,,Banner;0;1,{\an2}Fast
+Dialogue: 0:00:00.00,0:00:01.00,Box,,Scroll up;300;100;5;50,{\an3}Moving
+Dialogue: 0:00:00.00,0:00:01.00,Box,,Unknown;1,{\an1}Still

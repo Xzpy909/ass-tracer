@@ -1,0 +1,76 @@
+name: Checks
+
+# Pull requests from this repository already have the checks of their pushes.
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  tests:
+    name: Tests
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update
+      - run: cargo test
+
+  code:
+    name: Code and documentation
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  oldest-rust:
+    name: Oldest version of Rust
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.88 --profile minimal --no-self-update
+      - run: cargo +1.88 test
+
+  libass:
+    name: Comparison with libass
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    # The packages of other systems have other versions of the fonts.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update
+      - name: Install what libass needs, and fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            meson nasm libfontconfig-dev libfreetype-dev libfribidi-dev \
+            libharfbuzz-dev libunibreak-dev fonts-dejavu-core \
+            fonts-ipafont-gothic fonts-liberation fonts-noto-core fonts-texgyre
+      - run: tools/compare.sh
+      - name: Keep pictures that differ
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pictures
+          path: target/compare
