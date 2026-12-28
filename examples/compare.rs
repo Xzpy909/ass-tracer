@@ -122,6 +122,10 @@ fn set_options(renderer: &mut Renderer, options: &[&str]) -> Result<(), Box<dyn 
                     ..margins
                 };
             }
+            "video" => {
+                let (width, height) = value.split_once(',').ok_or("a video has two sizes")?;
+                renderer.set_video_size(width.parse()?, height.parse()?);
+            }
             "usable" => margins.usable = true,
             "size" => overrides.size = value.parse()?,
             "raised" => overrides.raised = value.parse()?,

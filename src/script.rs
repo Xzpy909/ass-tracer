@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use crate::color::{Color, ColorSpace, Rgb};
 use crate::embedded::{Decoder, EmbeddedFile, is_data};
 use crate::events::Events;
-use crate::number::{float, int};
+use crate::number::{field, float, int};
 
 /// A subtitle script.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -35,7 +35,9 @@ pub struct ScriptInfo {
     /// `WrapStyle`
     pub wrap_style: WrapStyle,
     /// `ScaledBorderAndShadow`: whether outlines, shadows and blur are in
-    /// script pixels rather than video pixels. False when it is missing.
+    /// script pixels rather than video pixels. When it is missing this is
+    /// only true for scripts that are likely to expect it: those with unusual
+    /// `Format` lines, and those that old versions of FFmpeg converted.
     pub scaled_border_and_shadow: bool,
     /// `Kerning`, if it is there.
     pub kerning: Option<bool>,
@@ -155,7 +157,8 @@ pub struct Event {
 pub enum Effect {
     /// The text moves sideways on one line.
     Banner {
-        /// Milliseconds per script pixel, at least 1.
+        /// Milliseconds per script pixel. Too low ones mean one pixel of the
+        /// video per millisecond.
         delay: i32,
         /// Whether it moves to the right.
         left_to_right: bool,
@@ -169,7 +172,8 @@ pub enum Effect {
         /// The lower edge of the visible area. If both edges are zero, the
         /// whole height is visible.
         bottom: i32,
-        /// Milliseconds per script pixel, at least 1.
+        /// Milliseconds per script pixel. Too low ones mean one pixel of the
+        /// video per millisecond.
         delay: i32,
     },
 }
@@ -207,6 +211,22 @@ const EVENT_FORMAT: &str = "Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,E
 const SSA_EVENT_FORMAT: &str = "Marked,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text";
 const MATROSKA_FORMAT: &str = "ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text";
 
+/// The headers that say how a script is meant to be drawn. FFmpeg writes the
+/// first three.
+const HEADERS: [&str; 11] = [
+    "ScriptType",
+    "PlayResX",
+    "PlayResY",
+    "LayoutResX",
+    "LayoutResY",
+    "Timer",
+    "WrapStyle",
+    "ScaledBorderAndShadow",
+    "Kerning",
+    "YCbCr Matrix",
+    "Language",
+];
+
 #[derive(Clone, Copy, PartialEq)]
 enum Section {
     Info,
@@ -219,7 +239,7 @@ enum Section {
 
 impl Section {
     fn from_header(line: &str) -> Option<Self> {
-        let name = line.strip_prefix('[')?.trim_end().strip_suffix(']')?;
+        let (name, _) = line.strip_prefix('[')?.split_once(']')?;
         Some(match name.trim().to_ascii_lowercase().as_str() {
             "script info" => Self::Info,
             "v4 styles" | "v4+ styles" => Self::Styles,
@@ -250,35 +270,35 @@ impl Script {
     /// from an old character set.
     pub fn parse_str(text: &str) -> Self {
         let mut parser = Parser::default();
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         for (i, line) in lines(text).enumerate() {
             if let Err(kind) = parser.line(line) {
                 parser.script.warnings.push(Warning { line: i + 1, kind });
             }
         }
-        parser.finish_file();
-        let mut script = parser.script;
-        script.info = ScriptInfo::from_headers(script.info.headers);
-        script
+        parser.finish()
     }
 
     /// Finds the style that an event refers to.
     ///
-    /// When several share the name, the last one counts. An unknown name gives
+    /// When several share the name, the last one counts. A leading `*` does not
+    /// count, and neither does the case of `Default`. An unknown name gives
     /// the style called `Default`, or without one a built-in style.
     pub fn style(&self, name: &str) -> Cow<'_, Style> {
-        self.named_style(name)
-            .or_else(|| self.named_style("Default"))
-            .map_or_else(|| Cow::Owned(Style::default()), Cow::Borrowed)
+        let name = name.trim_start_matches('*');
+        let is_default = name.eq_ignore_ascii_case("Default");
+        let named = self.named_style(name).filter(|_| !is_default);
+        let style = named.or_else(|| self.named_style("Default"));
+        style.unwrap_or_default()
     }
 
-    /// Finds a style by name, as [`Script::style`] but without a fallback.
+    /// Finds a style by its exact name. There is always one called `Default`.
     ///
     /// This is what `\r` needs: with an unknown name it goes back to the
     /// event's own style.
-    pub fn named_style(&self, name: &str) -> Option<&Style> {
-        let name = style_name(name);
-        self.styles.iter().rev().find(|style| style.name == name)
+    pub fn named_style(&self, name: &str) -> Option<Cow<'_, Style>> {
+        let own = self.styles.iter().rev().find(|style| style.name == name);
+        own.map(Cow::Borrowed)
+            .or_else(|| (name == "Default").then(Cow::default))
     }
 }
 
@@ -322,8 +342,9 @@ impl ScriptInfo {
             .map(|(_, value)| value.as_str())
     }
 
-    /// Fills in the other fields from the headers.
-    fn from_headers(headers: Vec<(String, String)>) -> Self {
+    /// Fills in the other fields from the headers. Scripts that do not say
+    /// whether outlines are scaled do as they are told here.
+    fn from_headers(headers: Vec<(String, String)>, is_scaled: bool) -> Self {
         let info = Self {
             headers,
             ..Self::default()
@@ -345,7 +366,7 @@ impl ScriptInfo {
                 .header("WrapStyle")
                 .and_then(|v| WrapStyle::from_number(int(v)))
                 .unwrap_or_default(),
-            scaled_border_and_shadow: flag("ScaledBorderAndShadow").unwrap_or(false),
+            scaled_border_and_shadow: flag("ScaledBorderAndShadow").unwrap_or(is_scaled),
             kerning: flag("Kerning"),
             headers: info.headers,
         }
@@ -365,7 +386,8 @@ impl WrapStyle {
 }
 
 impl Default for Style {
-    /// The style that is used when a script has none.
+    /// The style that is used when a script has none, the same as in libass.
+    /// Its weight of 200 means the lightest form that the font has.
     fn default() -> Self {
         let rgb = |r, g, b| Color {
             rgb: Rgb { r, g, b },
@@ -376,13 +398,13 @@ impl Default for Style {
             font_name: "Arial".to_owned(),
             font_size: 18.0,
             primary: rgb(255, 255, 255),
-            secondary: rgb(255, 255, 0),
+            secondary: rgb(0, 255, 255),
             outline_color: rgb(0, 0, 0),
             shadow_color: Color {
                 alpha: 128,
                 ..Color::default()
             },
-            weight: 700,
+            weight: 200,
             italic: false,
             underline: false,
             strike_out: false,
@@ -403,30 +425,55 @@ impl Default for Style {
 }
 
 impl Style {
+    /// Reads the fields. Without a value they are zero, except for the stretch.
     fn parse(format: &[String], values: &str, ssa: bool) -> Self {
-        let mut style = Self::default();
-        for (field, value) in format.iter().zip(values.split(',')) {
-            let value = value.trim();
+        let mut style = Self {
+            name: String::new(),
+            font_name: "Arial".to_owned(),
+            font_size: 0.0,
+            primary: Color::default(),
+            secondary: Color::default(),
+            outline_color: Color::default(),
+            shadow_color: Color::default(),
+            weight: 400,
+            italic: false,
+            underline: false,
+            strike_out: false,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            spacing: 0.0,
+            angle: 0.0,
+            border_style: BorderStyle::Outline,
+            outline: 0.0,
+            shadow: 0.0,
+            alignment: 1,
+            margin_l: 0,
+            margin_r: 0,
+            margin_v: 0,
+            encoding: 0,
+        };
+        let mut alpha_level = 0;
+        for (name, value) in fields(format, values) {
+            let flag = || field(value) != 0;
             let size = || float(value).max(0.0);
-            let flag = || int(value) != 0;
-            match field.as_str() {
-                "name" => style.name = style_name(value).to_owned(),
+            match name {
+                "name" => style.name = value.trim_start_matches('*').to_owned(),
                 "fontname" => style.font_name = value.to_owned(),
-                "fontsize" => style.font_size = size(),
+                "fontsize" => style.font_size = float(value).abs(),
                 "primarycolour" => style.primary = Color::parse_style(value),
                 "secondarycolour" => style.secondary = Color::parse_style(value),
                 "outlinecolour" => style.outline_color = Color::parse_style(value),
                 "backcolour" => style.shadow_color = Color::parse_style(value),
-                "bold" => style.weight = weight(int(value)),
+                "bold" => style.weight = weight(flag().into()),
                 "italic" => style.italic = flag(),
                 "underline" => style.underline = flag(),
                 "strikeout" => style.strike_out = flag(),
                 "scalex" => style.scale_x = size() / 100.0,
                 "scaley" => style.scale_y = size() / 100.0,
-                "spacing" => style.spacing = float(value),
+                "spacing" => style.spacing = size(),
                 "angle" => style.angle = float(value),
                 "borderstyle" => {
-                    style.border_style = match int(value) {
+                    style.border_style = match field(value) {
                         3 => BorderStyle::Box,
                         4 => BorderStyle::EventBox,
                         _ => BorderStyle::Outline,
@@ -435,22 +482,32 @@ impl Style {
                 "outline" => style.outline = size(),
                 "shadow" => style.shadow = size(),
                 "alignment" => {
-                    style.alignment = match int(value) {
-                        v if ssa && v != 0 => legacy_alignment(v),
-                        v @ 1..=9 => v as u8,
-                        _ => 2,
+                    style.alignment = match field(value) {
+                        // The original program had these two in other places.
+                        4 if ssa => 6,
+                        8 if ssa => 3,
+                        value if ssa => legacy_alignment(value),
+                        value => alignment(value),
                     }
                 }
-                "marginl" => style.margin_l = int(value),
-                "marginr" => style.margin_r = int(value),
-                "marginv" => style.margin_v = int(value),
-                "encoding" => style.encoding = int(value),
+                "alphalevel" => alpha_level = field(value).clamp(0, 255) as u8,
+                "marginl" => style.margin_l = field(value),
+                "marginr" => style.margin_r = field(value),
+                "marginv" => style.margin_v = field(value),
+                "encoding" => style.encoding = field(value),
                 _ => {}
             }
         }
+        if style.name.is_empty() {
+            style.name.push_str("Default");
+        }
         if ssa {
-            // SSA has one colour for both, and its shadows are half transparent.
+            // SSA has one colour for both. How transparent they are is written
+            // in another place, and shadows always are by half.
             style.outline_color = style.shadow_color;
+            style.primary.alpha = alpha_level;
+            style.secondary.alpha = alpha_level;
+            style.outline_color.alpha = alpha_level;
             style.shadow_color.alpha = 128;
         }
         style
@@ -482,21 +539,19 @@ impl Event {
     fn parse(format: &[String], values: &str) -> (Self, bool) {
         let mut event = Self::default();
         let (mut start, mut end) = (None, None);
-        for (field, raw) in format.iter().zip(values.splitn(format.len(), ',')) {
-            let value = raw.trim();
-            match field.as_str() {
-                "readorder" => event.read_order = int(value),
-                "layer" => event.layer = int(value),
-                "start" => start = parse_time(value),
-                "end" => end = parse_time(value),
+        for (name, value) in fields(format, values) {
+            match name {
+                "readorder" => event.read_order = field(value),
+                "layer" => event.layer = field(value),
+                "start" => start = parse_time(value.trim_end()),
+                "end" => end = parse_time(value.trim_end()),
                 "style" => event.style = value.to_owned(),
-                "name" => event.name = value.to_owned(),
-                "marginl" => event.margin_l = int(value),
-                "marginr" => event.margin_r = int(value),
-                "marginv" => event.margin_v = int(value),
-                "effect" => event.effect_text = value.to_owned(),
-                // Spaces around the text can be there on purpose.
-                "text" => event.text = raw.to_owned(),
+                "name" => event.name = value.trim_end().to_owned(),
+                "marginl" => event.margin_l = field(value),
+                "marginr" => event.margin_r = field(value),
+                "marginv" => event.margin_v = field(value),
+                "effect" => event.effect_text = value.trim_end().to_owned(),
+                "text" => event.text = value.to_owned(),
                 _ => {}
             }
         }
@@ -512,7 +567,7 @@ impl Event {
         let mut next = || parts.next().map(int);
         match name.as_str() {
             "banner" => Some(Effect::Banner {
-                delay: next()?.max(1),
+                delay: next()?,
                 left_to_right: next().unwrap_or(0) != 0,
             }),
             "scroll up" | "scroll down" => {
@@ -521,7 +576,7 @@ impl Event {
                     up: name == "scroll up",
                     top: a.min(b),
                     bottom: a.max(b),
-                    delay: next()?.max(1),
+                    delay: next()?,
                 })
             }
             _ => None,
@@ -533,9 +588,18 @@ impl Event {
 struct Parser {
     script: Script,
     section: Section,
+    /// Whether a line that looks like the header of an unknown section came
+    /// since. It can also be the second half of a line that somebody broke,
+    /// so everything that makes sense in the section before still counts.
+    is_lost: bool,
     ssa: bool,
     style_format: Option<Vec<String>>,
     event_format: Option<Vec<String>>,
+    /// Whether the script says that FFmpeg made it.
+    is_by_ffmpeg: bool,
+    /// Whether outlines should be scaled if no header says anything about it.
+    /// For years libass did that, and some scripts were only made for it.
+    is_scaled: bool,
     file: Option<Decoder>,
 }
 
@@ -544,9 +608,12 @@ impl Default for Parser {
         Self {
             script: Script::default(),
             section: Section::Unknown,
+            is_lost: false,
             ssa: false,
             style_format: None,
             event_format: None,
+            is_by_ffmpeg: false,
+            is_scaled: false,
             file: None,
         }
     }
@@ -554,49 +621,69 @@ impl Default for Parser {
 
 impl Parser {
     fn line(&mut self, line: &str) -> Result<(), WarningKind> {
-        let line = line.trim_start();
+        // Files that were put together can have byte order marks anywhere.
+        let line = line.trim_start_matches('\u{feff}').trim_start();
         let in_files = matches!(self.section, Section::Fonts | Section::Graphics);
-        // Encoded data can look like the header of a section, but only like
-        // one that nobody knows.
-        if let Some(section) = Section::from_header(line)
-            && !(in_files && section == Section::Unknown && is_data(line.trim_end()))
-        {
-            self.finish_file();
-            self.section = section;
-            if section == Section::Styles {
-                self.ssa = !line.contains('+');
+        match Section::from_header(line) {
+            Some(Section::Unknown) if !in_files => {
+                self.is_lost = true;
+                return Ok(());
             }
-            return Ok(());
+            // Encoded data can look like the header of an unknown section.
+            Some(Section::Unknown) if is_data(line.trim_end()) => {}
+            Some(section) => {
+                self.finish_file();
+                self.section = section;
+                self.is_lost = false;
+                if section == Section::Styles {
+                    self.ssa = !line.contains('+');
+                }
+                return Ok(());
+            }
+            None => {}
         }
         if in_files {
             self.file_line(line);
             return Ok(());
         }
         if line.trim_end().is_empty() || line.starts_with([';', '!']) {
+            self.is_by_ffmpeg |= line.starts_with("; Script generated by FFmpeg/Lavc");
             return Ok(());
         }
-        match self.section {
+        let result = match self.section {
             Section::Unknown => Ok(()),
             Section::Info => self.info_line(line),
             Section::Styles => self.style_line(line),
             Section::Events => self.event_line(line),
             Section::Fonts | Section::Graphics => unreachable!("handled above"),
-        }
+        };
+        result.or_else(|kind| match kind {
+            WarningKind::UnknownLine if self.is_lost => Ok(()),
+            _ => Err(kind),
+        })
     }
 
     fn info_line(&mut self, line: &str) -> Result<(), WarningKind> {
         let (key, value) = line.split_once(':').ok_or(WarningKind::UnknownLine)?;
         let (key, value) = (key.trim(), value.trim());
         if key.eq_ignore_ascii_case("ScriptType") {
-            self.ssa = value.eq_ignore_ascii_case("v4.00");
+            // Only the end counts, and unknown types change nothing.
+            self.ssa = value.ends_with("4.00") || (self.ssa && !value.ends_with("4.00+"));
         }
-        let headers = &mut self.script.info.headers;
-        headers.push((key.to_owned(), value.to_owned()));
+        if !self.is_lost || HEADERS.iter().any(|name| key.eq_ignore_ascii_case(name)) {
+            let headers = &mut self.script.info.headers;
+            headers.push((key.to_owned(), value.to_owned()));
+        }
         Ok(())
     }
 
     fn style_line(&mut self, line: &str) -> Result<(), WarningKind> {
         let (key, value) = keyword(line)?;
+        let usual = if self.ssa {
+            SSA_STYLE_FORMAT
+        } else {
+            STYLE_FORMAT
+        };
         match key.as_str() {
             "format" => {
                 let format = split_format(value);
@@ -604,14 +691,13 @@ impl Parser {
                     self.style_format = None;
                     return Err(WarningKind::BadFormat);
                 }
+                // Scripts with other fields were made for libass.
+                self.is_scaled |= format != split_format(usual);
                 self.style_format = Some(format);
             }
             "style" => {
-                let ssa = self.ssa;
-                let format = self.style_format.get_or_insert_with(|| {
-                    split_format(if ssa { SSA_STYLE_FORMAT } else { STYLE_FORMAT })
-                });
-                let style = Style::parse(format, value, ssa);
+                let format = self.style_format.get_or_insert_with(|| split_format(usual));
+                let style = Style::parse(format, value, self.ssa);
                 self.script.styles.push(style);
             }
             _ => return Err(WarningKind::UnknownLine),
@@ -621,6 +707,11 @@ impl Parser {
 
     fn event_line(&mut self, line: &str) -> Result<(), WarningKind> {
         let (key, value) = keyword(line)?;
+        let usual = if self.ssa {
+            SSA_EVENT_FORMAT
+        } else {
+            EVENT_FORMAT
+        };
         match key.as_str() {
             "format" => {
                 let format = split_format(value);
@@ -631,13 +722,11 @@ impl Parser {
                     self.event_format = None;
                     return Err(WarningKind::BadFormat);
                 }
+                self.is_scaled |= format != split_format(usual) || self.is_old_conversion();
                 self.event_format = Some(format);
             }
             "dialogue" | "comment" => {
-                let ssa = self.ssa;
-                let format = self.event_format.get_or_insert_with(|| {
-                    split_format(if ssa { SSA_EVENT_FORMAT } else { EVENT_FORMAT })
-                });
+                let format = self.event_format.get_or_insert_with(|| split_format(usual));
                 let (mut event, timed) = Event::parse(format, value);
                 if !timed {
                     return Err(WarningKind::BadTime);
@@ -677,6 +766,23 @@ impl Parser {
             files.push(file.finish());
         }
     }
+
+    fn finish(mut self) -> Script {
+        self.finish_file();
+        let mut script = self.script;
+        script.info = ScriptInfo::from_headers(script.info.headers, self.is_scaled);
+        script
+    }
+
+    /// Whether FFmpeg made this script out of other subtitles between 2014
+    /// and 2020, and nobody changed it since.
+    fn is_old_conversion(&self) -> bool {
+        let Script { info, styles, .. } = &self.script;
+        let headers = HEADERS.iter().filter(|name| info.header(name).is_some());
+        self.is_by_ffmpeg
+            && headers.eq(&HEADERS[..3])
+            && matches!(&styles[..], [style] if style.name.starts_with("Default"))
+    }
 }
 
 /// Splits `Keyword: value`.
@@ -699,15 +805,25 @@ fn split_format(line: &str) -> Vec<String> {
         .collect()
 }
 
-/// A leading `*` comes from old versions of the original program, and
-/// `Default` is the only name whose case does not matter.
-fn style_name(name: &str) -> &str {
-    let name = name.trim().trim_start_matches('*');
-    if name.eq_ignore_ascii_case("Default") {
-        "Default"
-    } else {
-        name
-    }
+/// The fields of a style or an event with their values. Spaces in front of a
+/// value do not count, but those after it do: names have to be written in the
+/// same way everywhere.
+fn fields<'a>(format: &'a [String], values: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+    let mut rest = Some(values);
+    format.iter().map_while(move |name| {
+        let all = rest.take()?;
+        // The text can have commas, and its spaces can be there on purpose.
+        if name == "text" {
+            return Some((name.as_str(), all));
+        }
+        let all = all.trim_start();
+        if all.is_empty() {
+            return None;
+        }
+        let (value, others) = all.split_once(',').unwrap_or((all, ""));
+        rest = Some(others);
+        Some((name.as_str(), value))
+    })
 }
 
 /// Converts the value of a bold field or tag to a font weight.
@@ -720,25 +836,31 @@ pub(crate) fn weight(value: i32) -> u16 {
     }
 }
 
+/// Reads an alignment that is written as on the numeric keypad. Other numbers
+/// have a place as well.
+fn alignment(value: i32) -> u8 {
+    let value = value.checked_abs().unwrap_or(2);
+    let column = if value == 0 { 1 } else { (value - 1) % 3 + 1 };
+    let row = ((value - 1) / 3).clamp(0, 2);
+    (column + 3 * row) as u8
+}
+
 /// Converts an alignment from SSA to the numeric keypad: the lowest two bits
 /// are left, centre and right, 4 is the top and 8 the middle.
 pub(crate) fn legacy_alignment(value: i32) -> u8 {
-    let column = match value & 3 {
-        // Not a real value. The original program shows it like 5.
-        0 => return 7,
-        column => column as u8,
-    };
+    let column = (value & 3).max(1) as u8;
     match value & 12 {
-        0 => column,
         4 => column + 6,
-        _ => column + 3,
+        8 => column + 3,
+        _ => column,
     }
 }
 
 /// Reads `h:mm:ss.cc` as milliseconds.
 ///
 /// One or two decimals are hundredths of a second, as other renderers read
-/// them. Three or more are taken as a decimal fraction.
+/// them. Three or more are taken as a decimal fraction. What comes after them
+/// does not matter.
 fn parse_time(s: &str) -> Option<i64> {
     let (negative, s) = match s.strip_prefix('-') {
         Some(s) => (true, s),
@@ -747,11 +869,10 @@ fn parse_time(s: &str) -> Option<i64> {
     let mut parts = s.splitn(3, ':').map(str::trim);
     let (hours, minutes, seconds) = (parts.next()?, parts.next()?, parts.next()?);
     let (seconds, fraction) = seconds.split_once(['.', ':']).unwrap_or((seconds, ""));
-    // Ten digits are far beyond any real time and cannot overflow below.
-    let number = |s: &str| {
-        let valid = (1..=10).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
-        valid.then(|| s.parse::<i64>().ok()).flatten()
-    };
+    let end = fraction.find(|c: char| !c.is_ascii_digit());
+    let fraction = &fraction[..end.unwrap_or(fraction.len())];
+    // Ten characters are far beyond any real time and cannot overflow below.
+    let number = |s: &str| s.parse::<i64>().ok().filter(|_| s.len() <= 10);
     let millis = match fraction.len() {
         0 => 0,
         1 | 2 => number(fraction)? * 10,
@@ -805,9 +926,12 @@ mod tests {
         assert_eq!(parse_time("0:00:01.234"), Some(1234));
         assert_eq!(parse_time("0:00:01"), Some(1000));
         assert_eq!(parse_time("0:00:01:50"), Some(1500));
+        assert_eq!(parse_time("0:00:01.50x"), Some(1500));
+        assert_eq!(parse_time("0:00:01.é"), Some(1000));
         assert_eq!(parse_time("-0:00:01.00"), Some(-1000));
+        assert_eq!(parse_time("0:00:-1.00"), Some(-1000));
         assert!(parse_time("9999999999:9999999999:9999999999.99").is_some());
-        for bad in ["", "0:01", "a:00:00.00", "0:00:01.é", "0:00:01.x5", "::"] {
+        for bad in ["", "0:01", "a:00:00.00", "0:00:x.50", "::"] {
             assert_eq!(parse_time(bad), None, "{bad:?}");
         }
     }
@@ -815,7 +939,12 @@ mod tests {
     #[test]
     fn alignments() {
         let converted = [1, 2, 3, 5, 6, 7, 9, 10, 11, 4, 8].map(legacy_alignment);
-        assert_eq!(converted, [1, 2, 3, 7, 8, 9, 4, 5, 6, 7, 7]);
+        assert_eq!(converted, [1, 2, 3, 7, 8, 9, 4, 5, 6, 7, 4]);
+        let strange = [0, -1, -5, 10, 11, 12, 13, i32::MIN].map(alignment);
+        assert_eq!(strange, [1, 1, 5, 7, 8, 9, 7, 2]);
+        for value in 1..=9 {
+            assert_eq!(i32::from(alignment(value)), value);
+        }
     }
 
     #[test]
@@ -863,7 +992,7 @@ mod tests {
         assert_eq!(
             effect("Banner;0"),
             Some(Effect::Banner {
-                delay: 1,
+                delay: 0,
                 left_to_right: false
             })
         );

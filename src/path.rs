@@ -36,7 +36,7 @@ pub(crate) struct Path {
 }
 
 /// The smallest rectangle around something.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Bounds {
     pub(crate) min: Point,
     pub(crate) max: Point,
@@ -192,48 +192,39 @@ impl Path {
     /// Makes a shape from drawing commands.
     pub(crate) fn from_drawing(commands: &[DrawCommand]) -> Self {
         let mut builder = DrawingBuilder::default();
-        let mut spline: Vec<Point> = Vec::new();
+        let mut closing = None;
         for command in commands {
-            if !matches!(
-                command,
-                DrawCommand::ExtendSpline(_) | DrawCommand::CloseSpline
-            ) {
-                builder.spline(&std::mem::take(&mut spline));
-            }
             match command {
-                DrawCommand::Move(p) => {
-                    builder.pen = *p;
-                    builder.started = false;
-                }
-                DrawCommand::MoveOpen(p) => builder.pen = *p,
+                DrawCommand::Move(_) => builder.started = false,
+                DrawCommand::MoveOpen(_) => {}
                 DrawCommand::Line(p) => {
-                    builder.start(builder.pen);
+                    builder.start(builder.last[3]);
                     builder.path.line_to(*p);
-                    builder.pen = *p;
                 }
                 DrawCommand::Bezier([a, b, p]) => {
-                    builder.start(builder.pen);
+                    builder.start(builder.last[3]);
                     builder.path.curve_to(*a, *b, *p);
-                    builder.pen = *p;
                 }
                 DrawCommand::Spline(points) => {
-                    spline.push(builder.pen);
-                    spline.extend(points);
+                    closing = Some([builder.last[3], points[0], points[1]]);
+                    points[..2].iter().for_each(|p| builder.remember(*p));
+                    builder.spline(points[2]);
+                    continue;
                 }
                 DrawCommand::ExtendSpline(p) => {
-                    if !spline.is_empty() {
-                        spline.push(*p);
-                    }
+                    builder.spline(*p);
+                    continue;
                 }
                 DrawCommand::CloseSpline => {
-                    if spline.len() > 3 {
-                        spline.extend_from_within(..3);
-                        builder.spline(&std::mem::take(&mut spline));
-                    }
+                    let points = closing.take().into_iter().flatten();
+                    points.for_each(|p| builder.spline(p));
+                    continue;
                 }
             }
+            for p in command.points() {
+                builder.remember(*p);
+            }
         }
-        builder.spline(&spline);
         builder.path
     }
 }
@@ -241,7 +232,8 @@ impl Path {
 #[derive(Default)]
 struct DrawingBuilder {
     path: Path,
-    pen: Point,
+    /// The last points of the drawing. The pen is where the last one is.
+    last: [Point; 4],
     /// Whether the current contour already has a point.
     started: bool,
 }
@@ -254,28 +246,31 @@ impl DrawingBuilder {
         }
     }
 
-    /// Adds a uniform cubic B-spline.
-    fn spline(&mut self, points: &[Point]) {
-        for w in points.windows(4) {
-            let blend = |weights: [f64; 4]| {
-                let sum = |get: fn(&Point) -> f64| {
-                    w.iter().zip(weights).map(|(p, k)| get(p) * k).sum::<f64>() / 6.0
-                };
-                Point {
-                    x: sum(|p| p.x),
-                    y: sum(|p| p.y),
-                }
+    fn remember(&mut self, p: Point) {
+        self.last.rotate_left(1);
+        self.last[3] = p;
+    }
+
+    /// Adds a part of a uniform cubic B-spline. Its control points are the
+    /// last ones and this one.
+    fn spline(&mut self, p: Point) {
+        self.remember(p);
+        let blend = |weights: [f64; 4]| {
+            let sum = |get: fn(&Point) -> f64| {
+                let parts = self.last.iter().zip(weights);
+                parts.map(|(p, k)| get(p) * k).sum::<f64>() / 6.0
             };
-            self.start(blend([1.0, 4.0, 1.0, 0.0]));
-            self.path.curve_to(
-                blend([0.0, 4.0, 2.0, 0.0]),
-                blend([0.0, 2.0, 4.0, 0.0]),
-                blend([0.0, 1.0, 4.0, 1.0]),
-            );
-        }
-        if let Some(last) = points.last() {
-            self.pen = *last;
-        }
+            Point {
+                x: sum(|p| p.x),
+                y: sum(|p| p.y),
+            }
+        };
+        let start = blend([1.0, 4.0, 1.0, 0.0]);
+        let first = blend([0.0, 4.0, 2.0, 0.0]);
+        let second = blend([0.0, 2.0, 4.0, 0.0]);
+        let end = blend([0.0, 1.0, 4.0, 1.0]);
+        self.start(start);
+        self.path.curve_to(first, second, end);
     }
 }
 

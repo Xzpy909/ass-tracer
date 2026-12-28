@@ -7,7 +7,7 @@
 use crate::raster::{Area, BLOCK, Mask};
 
 /// More passes than this take long and make no visible difference.
-const MAX_PASSES: u32 = 127;
+pub(crate) const MAX_PASSES: u32 = 127;
 
 /// The least blur that has to be left for a smaller copy. With less than that,
 /// its grid would show.

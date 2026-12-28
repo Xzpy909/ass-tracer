@@ -1,10 +1,12 @@
 //! What the tags of an event mean. They are read once, and then only what
 //! changes over time is worked out for each moment.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::overrides::StyleOverrides;
+use crate::blur::MAX_PASSES;
 use crate::color::{Color, Rgb};
 use crate::drawing::{DrawCommand, Point};
 use crate::font::FontSet;
@@ -90,7 +92,8 @@ pub(super) struct Drawing {
     /// The same shape always has the same number.
     pub(super) number: u32,
     pub(super) path: Path,
-    /// Around all points, also those that the pen only moves to.
+    /// Around all points as they are written, also those that the shape does
+    /// not touch.
     pub(super) bounds: Bounds,
     /// About how long all lines are together, horizontally and vertically.
     pub(super) length: Point,
@@ -108,17 +111,8 @@ pub(super) struct Drawings {
 impl Drawings {
     fn add(&mut self, commands: &[DrawCommand]) -> Arc<Drawing> {
         let path = Path::from_drawing(commands);
-        let mut all = path.clone();
-        for command in commands {
-            if let DrawCommand::Move(p) | DrawCommand::MoveOpen(p) = command {
-                all.move_to(*p);
-            }
-        }
-        let zero = Point::default();
-        let bounds = all.bounds().unwrap_or(Bounds {
-            min: zero,
-            max: zero,
-        });
+        let points = commands.iter().flat_map(DrawCommand::points);
+        let bounds = Bounds::around(points.copied()).unwrap_or_default();
         let mut key = Vec::with_capacity(4 * path.segments.len());
         let corners = [Segment::Move(bounds.min), Segment::Move(bounds.max)];
         for segment in path.segments.iter().chain(&corners) {
@@ -229,8 +223,8 @@ pub(super) struct Moment {
     pub(super) formats: Vec<(Format, usize)>,
     pub(super) position: Option<Point>,
     pub(super) clip: Option<Clip>,
-    /// 0 is fully visible, 255 is invisible.
-    pub(super) fade: u8,
+    /// 0 is fully visible, 255 is invisible. See [`faded`].
+    pub(super) fade: i32,
     /// By how much the box behind the whole event is larger, and its colour.
     pub(super) event_box: Option<(Point, Color)>,
 }
@@ -260,18 +254,20 @@ enum Change {
     Italic(bool),
     Underline(bool),
     StrikeOut(bool),
-    Number(Number, f64),
-    /// By this many tenths of the size.
-    GrowFont(f64),
-    EdgeBlur(u32),
+    /// To this font size. Instead of nothing, it is the last one.
+    FontSize(f64, f64),
+    /// By this many tenths of the font size. The last one is the same.
+    GrowFont(f64, f64),
+    /// To the first value, but not below the last one.
+    Number(Number, f64, f64),
+    EdgeBlur(f64),
     Rgb(Paint, Rgb),
-    Alpha(Paint, u8),
+    Alpha(Paint, u32),
 }
 
 /// The parts of a look that can change gradually.
 #[derive(Clone, Copy, Debug)]
 enum Number {
-    FontSize,
     BorderX,
     BorderY,
     ShadowX,
@@ -301,7 +297,6 @@ struct Fade {
 impl Look {
     fn number(&mut self, number: Number) -> &mut f64 {
         match number {
-            Number::FontSize => &mut self.font_size,
             Number::BorderX => &mut self.border.x,
             Number::BorderY => &mut self.border.y,
             Number::ShadowX => &mut self.shadow.x,
@@ -338,7 +333,9 @@ impl Program {
         }
         let mut reader = Reader {
             script,
-            style: &style,
+            own_style: &style,
+            style: Cow::Borrowed(&style),
+            start: 0,
             overrides,
             fonts,
             drawings,
@@ -353,11 +350,7 @@ impl Program {
                 wrap: script.info.wrap_style,
                 origin: None,
                 shape_clip: None,
-                margins: [
-                    margin(event.margin_l, style.margin_l),
-                    margin(event.margin_r, style.margin_r),
-                    margin(event.margin_v, style.margin_v),
-                ],
+                margins: [0; 3],
                 movable: effect.is_none(),
                 is_placed,
                 whole_text: style.encoding == -1,
@@ -380,10 +373,15 @@ impl Program {
         for item in items {
             reader.item(item);
         }
-        let (alignment, has_karaoke) = (reader.alignment, reader.has_karaoke);
         let mut program = reader.program;
-        program.alignment = alignment.unwrap_or(style.alignment);
-        if !has_karaoke {
+        program.alignment = reader.alignment.unwrap_or(style.alignment);
+        // Those of the style that was used last count.
+        program.margins = [
+            margin(event.margin_l, reader.style.margin_l),
+            margin(event.margin_r, reader.style.margin_r),
+            margin(event.margin_v, reader.style.margin_v),
+        ];
+        if !reader.has_karaoke {
             program.karaoke.clear();
         }
         if matches!(effect, Some(Effect::Banner { .. })) {
@@ -452,9 +450,10 @@ impl Program {
             let screen = [0.0, 0.0, self.screen.x, self.screen.y];
             let old = moment.clip.map_or(screen, |clip| clip.rect);
             let amount = amount(*ramp);
+            // It moves in whole steps.
             moment.clip = Some(Clip {
                 inverse: clip.inverse,
-                rect: std::array::from_fn(|i| mix(old[i], clip.rect[i], amount)),
+                rect: std::array::from_fn(|i| mix(old[i], clip.rect[i], amount).trunc()),
             });
         }
     }
@@ -469,22 +468,21 @@ impl Program {
             Change::Italic(on) => look.italic = on,
             Change::Underline(on) => look.underline = on,
             Change::StrikeOut(on) => look.strike_out = on,
-            Change::Number(number, new) => {
-                let value = look.number(number);
-                *value = mix(*value, new, amount);
-                match number {
-                    Number::FontSize => self.fix_size(look),
-                    Number::Blur => look.blur = look.blur.min(MAX_BLUR),
-                    _ => {}
-                }
+            Change::FontSize(size, original) => {
+                look.font_size = size_or(mix(look.font_size, size, amount), original);
             }
-            Change::GrowFont(by) => {
-                look.font_size *= 1.0 + amount * by / 10.0;
-                self.fix_size(look);
+            Change::GrowFont(by, original) => {
+                let size = look.font_size * (1.0 + amount * by / 10.0);
+                look.font_size = size_or(size, original);
+            }
+            Change::Number(number, new, least) => {
+                let value = look.number(number);
+                *value = mix(*value, new, amount).max(least);
+                look.blur = look.blur.min(MAX_BLUR);
             }
             Change::EdgeBlur(passes) => {
-                let passes = mix(look.edge_blur.into(), passes.into(), amount);
-                look.edge_blur = (passes + 0.5) as u32;
+                let passes = mix(look.edge_blur.into(), passes, amount);
+                look.edge_blur = ((passes + 0.5) as u32).min(MAX_PASSES);
             }
             Change::Rgb(paint, new) => {
                 let old = &mut colors[paint as usize].rgb;
@@ -497,23 +495,29 @@ impl Program {
             }
             Change::Alpha(paint, new) => {
                 let old = &mut colors[paint as usize].alpha;
-                *old = mix((*old).into(), new.into(), amount) as u8;
+                let value = mix((*old).into(), new.into(), amount);
+                // Only the lowest bits are left, or nothing at all.
+                let is_large = value > i32::MAX.into();
+                *old = if is_large { 0 } else { value as i32 as u8 };
             }
         }
     }
+}
 
-    fn fix_size(&self, look: &mut Look) {
-        // This is also right for values that are not numbers.
-        if look.font_size.is_nan() || look.font_size <= 0.0 {
-            look.font_size = self.starts[0].look.font_size;
-        }
-    }
+/// A font size, or another one if it makes no sense. That includes what is not
+/// a number.
+fn size_or(size: f64, original: f64) -> f64 {
+    if size > 0.0 { size } else { original }
 }
 
 /// Goes through the text of an event.
 struct Reader<'a> {
     script: &'a Script,
-    style: &'a Style,
+    own_style: &'a Style,
+    /// The style that tags without a value go back to, and its place among
+    /// the starts of the program.
+    style: Cow<'a, Style>,
+    start: usize,
     overrides: Option<&'a StyleOverrides>,
     fonts: &'a mut FontSet,
     drawings: &'a mut Drawings,
@@ -543,7 +547,7 @@ impl Reader<'_> {
                 let shape = self.drawings.add(&commands);
                 self.push(Symbol::Drawing {
                     shape,
-                    scale: drawing_scale(level),
+                    scale: drawing_scale(level as i32),
                     baseline_offset: self.baseline_offset,
                 });
             }
@@ -568,14 +572,23 @@ impl Reader<'_> {
 
     /// Notes what a tag does. Inside of `\t`, there is a ramp.
     fn tag(&mut self, tag: &Tag, ramp: Option<usize>) {
-        let style = self.style;
+        let style = &*self.style;
         let program = &mut self.program;
         let steps = &mut program.steps;
         let mut change = |change: Change| steps.push(Step::Change(change, ramp));
         // What goes back to the style does so at once.
-        let number = |value: Option<f64>, original: f64, number: Number| match value {
-            Some(value) => Step::Change(Change::Number(number, value), ramp),
-            None => Step::Change(Change::Number(number, original), None),
+        let number = |value: Option<f64>, original: f64, number: Number| {
+            let least = match (number, tag) {
+                (Number::BorderX | Number::BorderY, _) => 0.0,
+                (Number::ScaleX | Number::ScaleY | Number::Blur, _) => 0.0,
+                (_, Tag::Shadow { axis, .. }) if *axis == Axis::Both => 0.0,
+                _ => f64::MIN,
+            };
+            let ramp = ramp.filter(|_| value.is_some());
+            Step::Change(
+                Change::Number(number, value.unwrap_or(original), least),
+                ramp,
+            )
         };
         match *tag {
             Tag::Bold(weight) => change(Change::Weight(weight.unwrap_or(style.weight))),
@@ -591,22 +604,20 @@ impl Reader<'_> {
                 steps.extend(numbers.map(|n| number(distance, style.shadow, n)));
             }
             Tag::EdgeBlur(Some(passes)) => change(Change::EdgeBlur(passes)),
-            Tag::EdgeBlur(None) => steps.push(Step::Change(Change::EdgeBlur(0), None)),
-            Tag::Blur(blur) => {
-                let blur = blur.map(|blur| blur.min(MAX_BLUR));
-                steps.push(number(blur, 0.0, Number::Blur));
-            }
+            Tag::EdgeBlur(None) => steps.push(Step::Change(Change::EdgeBlur(0.0), None)),
+            Tag::Blur(blur) => steps.push(number(blur, 0.0, Number::Blur)),
             Tag::FontName(name) => {
                 let family = self.fonts.family(name.unwrap_or(&style.font_name));
                 change(Change::Family(family));
             }
-            Tag::FontSize(Some(FontSize::Relative(by))) => change(Change::GrowFont(by)),
             Tag::FontSize(size) => {
-                let size = match size {
-                    Some(FontSize::Absolute(size)) => Some(size),
-                    _ => None,
+                let original = style.font_size;
+                let (change, ramp) = match size {
+                    Some(FontSize::Absolute(size)) => (Change::FontSize(size, original), ramp),
+                    Some(FontSize::Relative(by)) => (Change::GrowFont(by, original), ramp),
+                    None => (Change::FontSize(original, original), None),
                 };
-                steps.push(number(size, style.font_size, Number::FontSize));
+                steps.push(Step::Change(change, ramp));
             }
             Tag::Scale { axis, factor } => {
                 if axis != Axis::Y {
@@ -623,7 +634,7 @@ impl Reader<'_> {
             Tag::ShearX(v) => steps.push(number(v, 0.0, Number::ShearX)),
             Tag::ShearY(v) => steps.push(number(v, 0.0, Number::ShearY)),
             Tag::Color { paint, color } => {
-                let original = program.starts[0].color(paint).rgb;
+                let original = program.starts[self.start].color(paint).rgb;
                 let ramp = ramp.filter(|_| color.is_some());
                 let change = Change::Rgb(paint, color.unwrap_or(original));
                 steps.push(Step::Change(change, ramp));
@@ -637,8 +648,9 @@ impl Reader<'_> {
                 ];
                 let ramp = ramp.filter(|_| alpha.is_some());
                 for each in all.into_iter().filter(|p| paint.is_none_or(|q| q == *p)) {
-                    let original = program.starts[0].color(each).alpha;
-                    let change = Change::Alpha(each, alpha.unwrap_or(original));
+                    let original = program.starts[self.start].color(each).alpha;
+                    let alpha = alpha.map_or(original.into(), |alpha| alpha as u32);
+                    let change = Change::Alpha(each, alpha);
                     steps.push(Step::Change(change, ramp));
                 }
             }
@@ -649,6 +661,9 @@ impl Reader<'_> {
                 ref tags,
             } => {
                 program.movable = false;
+                if tags.is_empty() {
+                    return;
+                }
                 let end = if end == 0 {
                     program.duration
                 } else {
@@ -680,16 +695,22 @@ impl Reader<'_> {
                 self.karaoke.restart = true;
             }
             Tag::Reset(name) => {
-                let mut start = 0;
-                if let Some(named) = name.and_then(|name| self.script.named_style(name)) {
-                    let mut named = named.clone();
-                    if let Some(overrides) = self.overrides {
-                        overrides.apply(&mut named, program.screen.y);
+                match name.and_then(|name| self.script.named_style(name)) {
+                    Some(mut named) => {
+                        if let Some(overrides) = self.overrides {
+                            overrides.apply(named.to_mut(), program.screen.y);
+                        }
+                        self.start = program.starts.len();
+                        program.starts.push(Format::new(&named, self.fonts));
+                        self.style = named;
                     }
-                    program.starts.push(Format::new(&named, self.fonts));
-                    start = program.starts.len() - 1;
+                    None => {
+                        self.start = 0;
+                        self.style = Cow::Borrowed(self.own_style);
+                    }
                 }
-                change(Change::Everything(start));
+                program.whole_text = self.style.encoding == -1;
+                change(Change::Everything(self.start));
             }
             Tag::Wrap(wrap) => {
                 program.wrap = wrap.unwrap_or(self.script.info.wrap_style);
@@ -801,8 +822,13 @@ fn mix(old: f64, new: f64, amount: f64) -> f64 {
 }
 
 /// What the coordinates of a drawing are multiplied with.
-fn drawing_scale(level: u32) -> f64 {
-    0.5f64.powi(level.min(64) as i32 - 1)
+fn drawing_scale(level: i32) -> f64 {
+    let divisor = 1i32.wrapping_shl(level.wrapping_sub(1) as u32);
+    if divisor > 0 {
+        f64::from(divisor).recip()
+    } else {
+        0.0
+    }
 }
 
 /// How far a time is between two others, from 0 to 1.
@@ -817,7 +843,7 @@ fn progress(time: f64, start: f64, end: f64) -> f64 {
 }
 
 /// Goes from the first transparency to the second and on to the third.
-fn fade(now: f64, alpha: [i32; 3], time: [f64; 4]) -> u8 {
+fn fade(now: f64, alpha: [i32; 3], time: [f64; 4]) -> i32 {
     let [first, second, third] = alpha.map(f64::from);
     let value = if now < time[0] {
         first
@@ -830,8 +856,14 @@ fn fade(now: f64, alpha: [i32; 3], time: [f64; 4]) -> u8 {
     } else {
         third
     };
-    // The cast keeps the value between 0 and 255.
-    value as u8
+    value as i32
+}
+
+/// Makes a colour more transparent. Below zero nothing happens, and numbers
+/// that are too large start again from zero.
+pub(super) fn faded(alpha: u8, fade: i32) -> u8 {
+    let (alpha, fade) = (u64::from(alpha), fade.max(0) as u64);
+    (alpha + fade - (alpha * fade + 127) / 255) as u8
 }
 
 #[cfg(test)]
@@ -845,7 +877,7 @@ mod tests {
         assert_eq!(values, [255, 255, 127, 0, 0, 50, 100, 100]);
     }
 
-    fn program(text: &str) -> Program {
+    fn program_in(script: &Script, text: &str) -> Program {
         let event = Event {
             end: 1000,
             text: text.to_owned(),
@@ -853,12 +885,16 @@ mod tests {
         };
         let mut fonts = FontSet::default();
         Program::new(
-            &Script::default(),
+            script,
             &event,
             &StyleOverrides::default(),
             &mut fonts,
             &mut Drawings::default(),
         )
+    }
+
+    fn program(text: &str) -> Program {
+        program_in(&Script::default(), text)
     }
 
     fn moment(text: &str, time: f64) -> Moment {
@@ -883,6 +919,31 @@ mod tests {
                 (4, 18.0, 2.0, 2.0)
             ]
         );
+    }
+
+    #[test]
+    fn styles_in_the_middle() {
+        let script = Script::parse(
+            b"[V4+ Styles]\nFormat: Name, Outline, MarginL, MarginR, MarginV\n\
+            Style: Default,1,2,3,4\nStyle: Sign,5,6,7,8\n",
+        );
+        // Tags without a value go back to the style before them. Without the
+        // exact name of a style, it is the one of the event.
+        let program = program_in(
+            &script,
+            r"a{\rSign}b{\bord2}c{\bord}d{\rsign}e{\bord3\bord}f",
+        );
+        let mut moment = Moment::default();
+        program.at(0.0, &mut moment);
+        let widths = moment
+            .formats
+            .iter()
+            .map(|(f, end)| (*end, f.look.border.x));
+        let widths: Vec<_> = widths.collect();
+        assert_eq!(widths, [(1, 1.0), (2, 5.0), (3, 2.0), (4, 5.0), (6, 1.0)]);
+        // The last one says how far the text is from the edges.
+        assert_eq!(program.margins, [2, 3, 4]);
+        assert_eq!(program_in(&script, r"a{\r}b{\rSign}c").margins, [6, 7, 8]);
     }
 
     #[test]
@@ -915,6 +976,26 @@ mod tests {
         assert_eq!(look(two, 200.0).blur, 2.0);
         assert_eq!(look(two, 700.0).blur, 2.0);
         assert!(!program(text).movable);
+        assert!(!program(r"{\t}a").movable);
+    }
+
+    #[test]
+    fn values_that_make_no_sense() {
+        let format = |text: &str| moment(text, 500.0).formats[0].0;
+        // Only the lowest 8 bits of an alpha value count: this is half of 511.
+        let alpha = |text| format(text).color(Paint::Primary).alpha;
+        assert_eq!(alpha(r"{\t(\1a&H1FF&)}a"), 255);
+        assert_eq!(alpha(r"{\t(\1a&H3FF&)}a"), 255);
+        assert_eq!(alpha(r"{\t(\1a&H300&)}a"), 128);
+        assert_eq!(alpha(r"{\1a&H180&}a"), 128);
+        // What is too small is only cut off after the change.
+        let look = |text| format(text).look;
+        assert_eq!(look(r"{\bord8\t(\bord-4)}a").border.x, 2.0);
+        assert_eq!(look(r"{\bord8\t(\bord-9)}a").border.x, 0.0);
+        assert_eq!(look(r"{\shad8\t(\xshad-9)}a").shadow.x, -0.5);
+        assert_eq!(look(r"{\be1\t(\be4)}a").edge_blur, 3);
+        assert_eq!(look(r"{\fs0}a").font_size, 18.0);
+        assert_eq!(look(r"{\fs30\fs-20}a").font_size, 18.0);
     }
 
     #[test]
@@ -939,6 +1020,9 @@ mod tests {
     fn clips_move_from_the_whole_screen() {
         let clip = moment(r"{\t(\clip(100,100,184,188))}a", 500.0).clip;
         assert_eq!(clip.unwrap().rect, [50.0, 50.0, 284.0, 238.0]);
+        // The edges are always between two pixels of the script.
+        let clip = moment(r"{\t(\clip(99,99,185,189))}a", 500.0).clip;
+        assert_eq!(clip.unwrap().rect, [49.0, 49.0, 284.0, 238.0]);
     }
 
     #[test]

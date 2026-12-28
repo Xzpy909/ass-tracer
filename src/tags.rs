@@ -1,6 +1,6 @@
-use crate::color::{Rgb, parse_tag_alpha};
+use crate::color::Rgb;
 use crate::drawing::{DrawCommand, Point, parse_drawing};
-use crate::number::{float, int};
+use crate::number::{float, hex, int};
 use crate::script::{WrapStyle, legacy_alignment, weight};
 
 /// How deep `\t` tags may be nested before the inner ones are ignored.
@@ -33,6 +33,10 @@ pub enum TextItem<'a> {
 /// `None` as a value means that the tag was written without one, or with one
 /// that is not allowed: it goes back to what the style says.
 ///
+/// Numbers are as they are written, even if they make no sense, such as a
+/// width below zero. In a [`Tag::Transform`] everything between them and what
+/// was there before counts.
+///
 /// [`Tag::Position`], [`Tag::Move`], [`Tag::Origin`], [`Tag::Fade`],
 /// [`Tag::Clip`] and [`Tag::Alignment`] concern the whole event, wherever
 /// they are written. The others affect the text after them.
@@ -49,10 +53,11 @@ pub enum Tag<'a> {
     StrikeOut(Option<bool>),
     /// `\bord`, `\xbord`, `\ybord`: outline width.
     Border { axis: Axis, width: Option<f64> },
-    /// `\shad`, `\xshad`, `\yshad`: shadow distance.
+    /// `\shad`, `\xshad`, `\yshad`: shadow distance. Only the last two can
+    /// move it to the left or up with a value below zero.
     Shadow { axis: Axis, distance: Option<f64> },
-    /// `\be`: number of passes of the simple edge blur.
-    EdgeBlur(Option<u32>),
+    /// `\be`: number of passes of the simple edge blur, rounded.
+    EdgeBlur(Option<f64>),
     /// `\blur`: strength of the Gaussian blur.
     Blur(Option<f64>),
     /// `\fn`
@@ -78,10 +83,11 @@ pub enum Tag<'a> {
     /// `\c` and `\1c` to `\4c`
     Color { paint: Paint, color: Option<Rgb> },
     /// `\1a` to `\4a`, and `\alpha` where `paint` is `None` and means all four.
-    /// 0 is opaque, 255 is invisible.
+    /// 0 is opaque, 255 is invisible. Of larger numbers only the lowest 8 bits
+    /// count.
     Alpha {
         paint: Option<Paint>,
-        alpha: Option<u8>,
+        alpha: Option<i32>,
     },
     /// `\an`, or `\a` converted to it: 1 to 9 as on a numeric keypad.
     /// The first one in an event counts.
@@ -154,7 +160,8 @@ pub enum Paint {
 /// The value of `\fs`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FontSize {
-    /// A size in script pixels, above zero.
+    /// A size in script pixels. If it is not above zero, the one of the style
+    /// is used.
     Absolute(f64),
     /// A signed value: the current size is multiplied by 1 + value / 10.
     Relative(f64),
@@ -178,8 +185,9 @@ pub enum ClipShape {
     Rect([i32; 4]),
     /// A drawing.
     Drawing {
-        /// Coordinates are divided by 2^(level - 1).
-        level: u32,
+        /// Coordinates are divided by 2^(level - 1). With a value below 1,
+        /// nothing is left of the shape.
+        level: i32,
         /// The shape.
         commands: Vec<DrawCommand>,
     },
@@ -269,7 +277,7 @@ const NAMES: [&str; 54] = [
 /// Reads the inside of a pair of braces, or of a `\t`.
 fn parse_tags<'a>(mut s: &'a str, depth: u32, out: &mut Vec<Tag<'a>>) {
     while let Some(start) = s.find('\\') {
-        s = s[start + 1..].trim_start();
+        s = s[start + 1..].trim_start_matches(SPACES);
         let end = s.find(['(', '\\']).unwrap_or(s.len());
         let head = &s[..end];
         s = &s[end..];
@@ -291,6 +299,9 @@ struct Args<'a> {
     has_tags: bool,
 }
 
+/// Spaces as they are skipped between tags and values.
+const SPACES: [char; 2] = [' ', '\t'];
+
 impl<'a> Args<'a> {
     /// Reads what follows an opening parenthesis. Returns the rest as well.
     ///
@@ -299,6 +310,7 @@ impl<'a> Args<'a> {
     fn parse(mut s: &'a str) -> (Self, &'a str) {
         let mut args = Self::default();
         loop {
+            s = s.trim_start_matches(SPACES);
             let end = s.find([',', '\\', ')']).unwrap_or(s.len());
             if s[end..].starts_with(',') {
                 args.push(&s[..end]);
@@ -312,8 +324,9 @@ impl<'a> Args<'a> {
         }
     }
 
+    /// Adds a value, which may still have spaces in front.
     fn push(&mut self, value: &'a str) {
-        let value = value.trim();
+        let value = value.trim_end_matches(SPACES);
         if !value.is_empty() {
             self.values.push(value);
         }
@@ -392,7 +405,7 @@ fn parse_tag<'a>(name: &str, inline: &'a str, mut args: Args<'a>, depth: u32) ->
                     commands: parse_drawing(drawing),
                 },
                 [level, drawing] => ClipShape::Drawing {
-                    level: int(level).max(1).unsigned_abs(),
+                    level: int(level),
                     commands: parse_drawing(drawing),
                 },
                 _ => return None,
@@ -403,19 +416,22 @@ fn parse_tag<'a>(name: &str, inline: &'a str, mut args: Args<'a>, depth: u32) ->
             });
         }
         "t" => {
-            if !args.has_tags || depth >= MAX_DEPTH {
-                return None;
-            }
-            let body = args.values.pop()?;
+            let body = args.values.pop().filter(|_| args.has_tags);
             let (start, end, accel) = match args.values[..] {
-                [] => (0, 0, 1.0),
                 [accel] => (0, 0, float(accel)),
-                [a, b] => (int(a), int(b), 1.0),
+                // Only here the times can have an exponent.
+                [a, b] => (float(a) as i32, float(b) as i32, 1.0),
                 [a, b, accel] => (int(a), int(b), float(accel)),
-                _ => return None,
+                _ => (0, 0, 1.0),
             };
             let mut tags = Vec::new();
-            parse_tags(body, depth + 1, &mut tags);
+            if let Some(body) = body
+                && args.values.len() <= 3
+                && depth < MAX_DEPTH
+            {
+                parse_tags(body, depth + 1, &mut tags);
+            }
+            // Even without any tags, it can have an influence on the place.
             return Some(Tag::Transform {
                 start,
                 end,
@@ -433,7 +449,6 @@ fn parse_tag<'a>(name: &str, inline: &'a str, mut args: Args<'a>, depth: u32) ->
         [b'y', ..] | [.., b'y'] => Axis::Y,
         _ => Axis::Both,
     };
-    let width = args.float().map(|v| v.max(0.0));
     let paint = match name.as_bytes()[0] {
         b'2' => Paint::Secondary,
         b'3' => Paint::Outline,
@@ -453,27 +468,32 @@ fn parse_tag<'a>(name: &str, inline: &'a str, mut args: Args<'a>, depth: u32) ->
         "i" => Tag::Italic(args.flag()),
         "u" => Tag::Underline(args.flag()),
         "s" => Tag::StrikeOut(args.flag()),
-        "bord" | "xbord" | "ybord" => Tag::Border { axis, width },
-        "shad" => Tag::Shadow {
+        "bord" | "xbord" | "ybord" => Tag::Border {
             axis,
-            distance: width,
+            width: args.float(),
         },
-        "xshad" | "yshad" => Tag::Shadow {
+        "shad" | "xshad" | "yshad" => Tag::Shadow {
             axis,
             distance: args.float(),
         },
-        "be" => Tag::EdgeBlur(args.int().map(|v| v.max(0).unsigned_abs())),
-        "blur" => Tag::Blur(width),
-        "fn" => Tag::FontName(args.first().filter(|name| *name != "0")),
-        "fs" => Tag::FontSize(match (args.first(), args.float()) {
-            (Some(s), Some(v)) if s.starts_with(['+', '-']) => Some(FontSize::Relative(v)),
-            (_, Some(v)) if v > 0.0 => Some(FontSize::Absolute(v)),
-            _ => None,
-        }),
+        "be" => Tag::EdgeBlur(args.float()),
+        "blur" => Tag::Blur(args.float()),
+        "fn" => {
+            let name = args.first().filter(|name| *name != "0");
+            Tag::FontName(name.map(|name| name.trim_start_matches(SPACES)))
+        }
+        "fs" => Tag::FontSize(args.first().map(|s| {
+            // With spaces in front it is not relative.
+            if s.starts_with(['+', '-']) {
+                FontSize::Relative(float(s))
+            } else {
+                FontSize::Absolute(float(s))
+            }
+        })),
         "fsc" => Tag::Scale { axis, factor: None },
         "fscx" | "fscy" => Tag::Scale {
             axis,
-            factor: width.map(|v| v / 100.0),
+            factor: args.float().map(|v| v / 100.0),
         },
         "fsp" => Tag::Spacing(args.float()),
         "frx" => Tag::RotateX(args.float()),
@@ -488,14 +508,19 @@ fn parse_tag<'a>(name: &str, inline: &'a str, mut args: Args<'a>, depth: u32) ->
         },
         "alpha" | "1a" | "2a" | "3a" | "4a" => Tag::Alpha {
             paint: (name != "alpha").then_some(paint),
-            alpha: args.first().map(parse_tag_alpha),
+            alpha: args.first().map(hex),
         },
         "an" => Tag::Alignment(
             args.int()
                 .and_then(|v| u8::try_from(v).ok())
                 .filter(|v| (1..=9).contains(v)),
         ),
-        "a" => Tag::Alignment(args.int().filter(|v| *v != 0).map(legacy_alignment)),
+        "a" => Tag::Alignment(match args.int() {
+            // Not real values. The original program shows them like 5.
+            Some(4 | 8) => Some(7),
+            Some(v @ 1..=11) => Some(legacy_alignment(v)),
+            _ => None,
+        }),
         "k" => karaoke(KaraokeKind::Instant, 1000),
         "K" | "kf" => karaoke(KaraokeKind::Sweep, 1000),
         "ko" => karaoke(KaraokeKind::Outline, 1000),
@@ -577,7 +602,7 @@ mod tests {
                 Tag::FontSize(Some(FontSize::Absolute(40.0))),
                 Tag::FontSize(Some(FontSize::Relative(5.0))),
                 Tag::FontSize(Some(FontSize::Relative(-2.0))),
-                Tag::FontSize(None),
+                Tag::FontSize(Some(FontSize::Absolute(0.0))),
                 Tag::FontSize(None),
                 Tag::FontSize(Some(FontSize::Absolute(12.0))),
                 Tag::Scale {
@@ -606,7 +631,7 @@ mod tests {
             [
                 Tag::Border {
                     axis: Axis::Both,
-                    width: Some(0.0)
+                    width: Some(-1.0)
                 },
                 Tag::Border {
                     axis: Axis::X,
@@ -618,9 +643,9 @@ mod tests {
                 },
                 Tag::Shadow {
                     axis: Axis::Both,
-                    distance: Some(0.0)
+                    distance: Some(-3.0)
                 },
-                Tag::EdgeBlur(Some(2)),
+                Tag::EdgeBlur(Some(2.0)),
                 Tag::Blur(Some(0.6)),
             ]
         );
@@ -629,7 +654,7 @@ mod tests {
     #[test]
     fn colors_and_alphas() {
         assert_eq!(
-            tags(r"\c&H0000FF&\3c&HFF0000&\4c\alpha&H80&\2aFF"),
+            tags(r"\c&H0000FF&\3c&HFF0000&\4c\alpha&H80&\2aFF\1a1FF"),
             [
                 Tag::Color {
                     paint: Paint::Primary,
@@ -651,6 +676,10 @@ mod tests {
                     paint: Some(Paint::Secondary),
                     alpha: Some(255)
                 },
+                Tag::Alpha {
+                    paint: Some(Paint::Primary),
+                    alpha: Some(511)
+                },
             ]
         );
     }
@@ -658,8 +687,8 @@ mod tests {
     #[test]
     fn alignment() {
         assert_eq!(
-            tags(r"\an8\an0\an10\a2\a6\a10\a4\a0"),
-            [8, 0, 0, 2, 8, 5, 7, 0].map(|v| Tag::Alignment((v != 0).then_some(v)))
+            tags(r"\an8\an0\an10\a2\a6\a10\a4\a0\a11\a12"),
+            [8, 0, 0, 2, 8, 5, 7, 0, 6, 0].map(|v| Tag::Alignment((v != 0).then_some(v)))
         );
     }
 
@@ -770,7 +799,39 @@ mod tests {
                 t(100, 200, 0.5),
             ]
         );
-        assert_eq!(tags(r"\t(1,2)\t\t()"), []);
+        let nothing = Tag::Transform {
+            start: 0,
+            end: 0,
+            accel: 1.0,
+            tags: Vec::new(),
+        };
+        assert_eq!(tags(r"\t(1,2)\t\t()"), [(); 3].map(|()| nothing.clone()));
+    }
+
+    #[test]
+    fn spaces_and_strange_numbers() {
+        assert_eq!(
+            tags(r"\ fs 40\fs +5\fn Moonforge \r Whiplash\t(1e2,3e2,\i 1 )\clip( -3 , )"),
+            [
+                Tag::FontSize(Some(FontSize::Absolute(40.0))),
+                Tag::FontSize(Some(FontSize::Absolute(5.0))),
+                Tag::FontName(Some("Moonforge")),
+                Tag::Reset(Some(" Whiplash")),
+                Tag::Transform {
+                    start: 100,
+                    end: 300,
+                    accel: 1.0,
+                    tags: vec![Tag::Italic(Some(true))]
+                },
+                Tag::Clip {
+                    inverse: false,
+                    shape: ClipShape::Drawing {
+                        level: 1,
+                        commands: Vec::new()
+                    }
+                },
+            ]
+        );
     }
 
     #[test]

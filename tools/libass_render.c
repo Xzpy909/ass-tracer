@@ -14,6 +14,8 @@ static void set_option(ASS_Renderer *r, const char *option) {
     double value;
     if (sscanf(option, "margins=%d,%d,%d,%d", &left, &top, &right, &bottom) == 4)
         ass_set_margins(r, top, bottom, left, right);
+    else if (sscanf(option, "video=%d,%d", &left, &top) == 2)
+        ass_set_storage_size(r, left, top);
     else if (!strcmp(option, "usable"))
         ass_set_use_margins(r, 1);
     else if (sscanf(option, "size=%lf", &value) == 1)

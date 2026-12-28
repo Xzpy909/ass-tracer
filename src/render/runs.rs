@@ -56,7 +56,10 @@ pub(super) struct Effects {
     /// The standard deviations.
     pub(super) blur: Point,
     pub(super) edge_blur: u32,
-    pub(super) shadow: Point,
+    /// The part of a pixel by which the shadow is moved, in steps. Whole
+    /// pixels do not change how it looks, so events with different shadows
+    /// can share a run.
+    pub(super) shadow: (u16, u16),
 }
 
 /// A letter in steps of a part of a pixel.
@@ -127,7 +130,7 @@ impl Letter {
 
 /// Moves something by a number of pixels, of which only the part after the
 /// point is left to do.
-fn split(shadow: Point) -> ((i32, i32), (u16, u16)) {
+pub(super) fn split_shadow(shadow: Point) -> ((i32, i32), (u16, u16)) {
     let steps = [shadow.x, shadow.y].map(|v| (v * SHADOW_STEPS).round() as i32);
     let [x, y] = steps.map(|v| (v >> 6, (v & 63) as u16));
     ((x.0, y.0), (x.1, y.1))
@@ -189,7 +192,7 @@ impl Run {
 
     /// Everything that the masks depend on.
     pub(super) fn key(&self) -> Vec<u64> {
-        let (_, (right, down)) = split(self.effects.shadow);
+        let (right, down) = self.effects.shadow;
         let mut key = Vec::with_capacity(12 + 2 * self.letters.len());
         key.extend([self.letters.len(), self.lines.len(), self.boxes.len()].map(|v| v as u64));
         key.push(
@@ -255,12 +258,17 @@ impl Run {
 
     /// The part of the run that has to be made, so that everything is right
     /// inside of some limits. There may be nothing at all.
-    pub(super) fn window(&self, limits: Area, whole: usize) -> Option<Option<Area>> {
+    pub(super) fn window(
+        &self,
+        limits: Area,
+        shadow: Option<(i32, i32)>,
+        whole: usize,
+    ) -> Option<Option<Area>> {
         let (x, y) = self.softness;
         let near = |limits: Area| limits.grown(x + 1, y + 1).intersect(&self.area);
         // What is outside can have a shadow inside.
-        let (shadow, _) = split(self.effects.shadow);
-        let needed = near(limits).union(&near(limits.moved(-shadow.0, -shadow.1)));
+        let (right, down) = shadow.unwrap_or_default();
+        let needed = near(limits).union(&near(limits.moved(-right, -down)));
         if needed.is_empty() {
             return None;
         }
@@ -585,21 +593,21 @@ impl Layers {
         })
     }
 
-    /// The shadow of the outline, with or without the letters, and how far it
-    /// has to be moved. Without an outline it is that of the letters.
-    pub(super) fn shadow(&self, run: &Run, with_letters: bool) -> (&Arc<Mask>, (i32, i32)) {
-        let (whole, (right, down)) = split(run.effects.shadow);
+    /// The shadow of the outline, with or without the letters. Without an
+    /// outline it is that of the letters. It still has to be moved by whole
+    /// pixels.
+    pub(super) fn shadow(&self, run: &Run, with_letters: bool) -> &Arc<Mask> {
+        let (right, down) = run.effects.shadow;
         let source = if run.effects.has_outline {
             self.outline(with_letters)
         } else {
             &self.fill
         };
         if (right, down) == (0, 0) {
-            return (source, whole);
+            return source;
         }
         let shadow = &self.shadows[usize::from(with_letters)];
-        let shadow = shadow.get_or_init(|| Arc::new(source.shifted(right, down)));
-        (shadow, whole)
+        shadow.get_or_init(|| Arc::new(source.shifted(right, down)))
     }
 }
 

@@ -1,4 +1,4 @@
-use crate::number::wrapping_u32;
+use crate::number::{field, hex};
 
 /// A colour without transparency, as used by the `\c` family of tags.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -142,36 +142,19 @@ impl Rgb {
 
     /// Reads the value of a colour tag, which is always hexadecimal.
     pub(crate) fn parse_tag(s: &str) -> Self {
-        Self::from_bgr(tag_hex(s))
+        Self::from_bgr(hex(s) as u32)
     }
 }
 
 impl Color {
-    /// Reads a colour from a style: hexadecimal after `&H` or `0x`, else decimal.
+    /// Reads a colour from a style.
     pub(crate) fn parse_style(s: &str) -> Self {
-        let s = s.trim_start();
-        let prefix = s.get(..2).unwrap_or("");
-        let value = if prefix.eq_ignore_ascii_case("&H") || prefix.eq_ignore_ascii_case("0x") {
-            wrapping_u32(&s[2..], 16)
-        } else if let Some(s) = s.strip_prefix('-') {
-            wrapping_u32(s, 10).wrapping_neg()
-        } else {
-            wrapping_u32(s, 10)
-        };
+        let value = field(s) as u32;
         Self {
             rgb: Rgb::from_bgr(value),
             alpha: value.to_le_bytes()[3],
         }
     }
-}
-
-/// Reads the value of an alpha tag.
-pub(crate) fn parse_tag_alpha(s: &str) -> u8 {
-    tag_hex(s).to_le_bytes()[0]
-}
-
-fn tag_hex(s: &str) -> u32 {
-    wrapping_u32(s.trim_start_matches(['&', 'H', 'h', ' ']), 16)
 }
 
 #[cfg(test)]
@@ -237,7 +220,13 @@ mod tests {
         for s in ["&H010203&", "&H010203", "H010203&", "10203", "&&H10203&"] {
             assert_eq!(Rgb::parse_tag(s), expected, "{s}");
         }
-        assert_eq!(parse_tag_alpha("&HFF&"), 255);
-        assert_eq!(parse_tag_alpha("80"), 128);
+        // Eight digits are too much if the first one is large.
+        let white = Rgb {
+            r: 255,
+            g: 255,
+            b: 255,
+        };
+        assert_eq!(Rgb::parse_tag("&H80010203&"), white);
+        assert_eq!(Rgb::parse_tag("&H70010203&"), expected);
     }
 }

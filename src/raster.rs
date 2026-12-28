@@ -321,7 +321,7 @@ pub(crate) struct Canvas {
 impl Canvas {
     /// Covers everything that is inside of some shapes. Those with the flag
     /// are taken away from the others. `depth` is how many of their parts may
-    /// lie on top of each other.
+    /// lie on top of each other. What the mask covers already is added.
     ///
     /// Returns which way the lines go around what is inside.
     pub(crate) fn fill(
@@ -655,7 +655,7 @@ impl<T: Cell> Cells<T> {
                 *cells = [T::default(); BLOCK];
                 lowest = std::array::from_fn(|i| lowest[i].min(sums[i]));
                 highest = std::array::from_fn(|i| highest[i].max(sums[i]));
-                *out = std::array::from_fn(|i| out[i].max(sums[i].coverage()));
+                *out = std::array::from_fn(|i| out[i].saturating_add(sums[i].coverage()));
             }
         }
         self.data[size..size + 2 * width].fill(T::default());
@@ -732,6 +732,13 @@ mod tests {
         );
         let ring = fill(&[(&large, false), (&small, true)], LIMITS);
         assert_eq!(total(&ring), 64.0);
+        // Two that meet inside of a pixel leave no gap.
+        let halves = [
+            shape("m 0 0 l 4.5 0 4.5 9 0 9"),
+            shape("m 4.5 0 l 9 0 9 9 4.5 9"),
+        ];
+        let both = fill(&[(&halves[0], false), (&halves[1], false)], LIMITS);
+        assert_eq!(total(&both), 81.0);
     }
 
     /// Compares with the share of points inside, for shapes whose parts do not

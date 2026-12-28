@@ -3,13 +3,13 @@
 
 use std::sync::{Arc, OnceLock};
 
-use super::event::{Drawings, Format, Look, Moment, Program, Symbol};
+use super::event::{Drawings, Format, Look, Moment, Program, Symbol, faded};
 use super::glyphs::{Later, Manner, Pen, STEPS, Shape, Tools, lines_effort};
 use super::layout::{Arrangement, Place};
 use super::overrides::StyleOverrides;
 use super::paint::{Layer, without};
 use super::project::{Local, Turn};
-use super::runs::{Effects, Layers, Letter, MissingLetter, Run, Slab, Store, View};
+use super::runs::{Effects, Layers, Letter, MissingLetter, Run, Slab, Store, View, split_shadow};
 use super::scale::Scale;
 use super::text::{Shaped, has_same_glyphs};
 use crate::blur;
@@ -47,11 +47,10 @@ pub(super) struct Shared<'a> {
 
 impl Shared<'_> {
     /// Makes a colour more transparent, and turns that into how opaque it is.
-    fn faded(&self, color: Color, fade: u8) -> (Rgb, u8) {
-        let visible = u32::from(255 - color.alpha) * u32::from(255 - fade);
+    fn faded(&self, color: Color, fade: i32) -> (Rgb, u8) {
         let rgb = color.rgb;
         let rgb = self.colors.map_or(rgb, |colors| colors.apply(rgb));
-        (rgb, ((visible + 127) / 255) as u8)
+        (rgb, 255 - faded(color.alpha, fade))
     }
 }
 
@@ -105,6 +104,8 @@ struct KeptRun {
     turn: Option<Turn>,
     /// The left edge of its letters, from the start of the first one.
     left: f64,
+    /// By how many whole pixels its shadow is moved, if it has one.
+    shadow: Option<(i32, i32)>,
     /// Where it starts on the screen.
     start: Point,
     pixel: (i32, i32),
@@ -307,8 +308,9 @@ impl Kept {
             // Whether it is visible depends on the clip, but not which part of
             // it is made, so that others can use it as well.
             let whole = (2 * shared.screen.size()).max(1 << 20);
-            let is_visible = kept.run.window(from_start(limits), whole).is_some();
-            let window = kept.run.window(from_start(shared.screen), whole);
+            let window = |limits: Area| kept.run.window(from_start(limits), kept.shadow, whole);
+            let is_visible = window(limits).is_some();
+            let window = window(shared.screen);
             let view = window
                 .filter(|_| is_visible)
                 .map(|window| View { step, window });
@@ -435,10 +437,10 @@ impl Kept {
         // Within an event, all shadows are behind all outlines, and those are
         // behind all letters.
         for drawn in runs.iter().filter(|_| !has_box) {
-            if let Some((mask, by)) = drawn.shadow() {
+            if let Some((mask, (right, down))) = drawn.shadow() {
                 let (x, y) = drawn.kept.pixel;
                 let color = drawn.format.color(Paint::Shadow);
-                paint(mask, (x + by.0, y + by.1), color, everywhere);
+                paint(mask, (x + right, y + down), color, everywhere);
             }
         }
         for drawn in &runs {
@@ -602,13 +604,15 @@ struct Drawn<'a> {
 }
 
 impl<'a> Drawn<'a> {
+    /// The mask of the shadow, and by how many pixels it has to be moved.
     fn shadow(&self) -> Option<(&'a Arc<Mask>, (i32, i32))> {
-        let run = &self.kept.run;
-        if run.effects.shadow == Point::default() || (self.invisible && !run.effects.has_outline) {
+        let KeptRun { run, shadow, .. } = self.kept;
+        let by = (*shadow)?;
+        if self.invisible && !run.effects.has_outline {
             return None;
         }
         // It has the letters cut out only if they are invisible.
-        Some(self.layers.shadow(run, !self.invisible))
+        Some((self.layers.shadow(run, !self.invisible), by))
     }
 
     fn outline(&self) -> Option<&'a Arc<Mask>> {
@@ -649,15 +653,17 @@ impl Builder<'_> {
             y: look.shadow.y * scale.border_y,
         };
         let has_border = border != Point::default();
+        let has_shadow = shadow != Point::default();
+        let (whole, part) = split_shadow(shadow);
         let mut effects = Effects {
             border: self.pen_width(border, turn.is_some()),
-            has_outline: has_border || (is_boxed && shadow != Point::default()),
+            has_outline: has_border || (is_boxed && has_shadow),
             blur: Point {
                 x: look.blur * scale.blur_x * BLUR_SCALE,
                 y: look.blur * scale.blur_y * BLUR_SCALE,
             },
             edge_blur: look.edge_blur,
-            shadow,
+            shadow: part,
         };
         if blur::is_nothing(effects.blur.x) && blur::is_nothing(effects.blur.y) {
             effects.blur = Point::default();
@@ -694,6 +700,7 @@ impl Builder<'_> {
             ascent,
             turn,
             left,
+            shadow: has_shadow.then_some(whole),
             start: Point::default(),
             pixel: (0, 0),
             layers: None,

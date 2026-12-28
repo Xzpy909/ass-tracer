@@ -74,17 +74,19 @@ impl Cmap {
 
     /// The glyph for a character, or `None` if the font does not have it.
     pub(super) fn glyph(&self, table: &[u8], c: char) -> Option<u16> {
+        let table = table.get(self.offset..)?;
+        let find = |code| lookup(table, code).filter(|glyph| *glyph != 0);
         let code = u32::from(c);
-        let code = match self.numbers {
-            Numbers::Characters => code,
-            Numbers::Symbols => 0xf000 | code,
+        match self.numbers {
+            Numbers::Characters => find(code),
+            // Some old fonts have their symbols at the usual characters.
+            Numbers::Symbols => find(0xf000 | code).or_else(|| find(code)),
             Numbers::Arabic(start, order) => {
                 let run = order.iter().rev().find(|(first, _)| *first <= code);
                 let letter = run.and_then(|(first, run)| run.get((code - first) as usize));
-                letter.map_or(code, |letter| start + u32::from(*letter))
+                find(letter.map_or(code, |letter| start + u32::from(*letter)))
             }
-        };
-        lookup(table.get(self.offset..)?, code).filter(|glyph| *glyph != 0)
+        }
     }
 
     /// The glyph for a character in the variant that a second one chooses.
@@ -394,7 +396,8 @@ mod tests {
             Cmap::find(&table, charset)?.glyph(&table, wanted)
         };
         assert_eq!(find(0xf061, 0, 'a'), Some(1));
-        assert_eq!(find(0x61, 0, 'a'), None);
+        assert_eq!(find(0x61, 0, 'a'), Some(1));
+        assert_eq!(find(0x62, 0, 'a'), None);
         // The letter beh in the two orders.
         assert_eq!(find(0xf14a, 178, '\u{628}'), Some(1));
         assert_eq!(find(0xf24a, 179, '\u{628}'), None);

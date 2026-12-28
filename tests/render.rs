@@ -36,6 +36,17 @@ fn outline_and_shadow() {
 }
 
 #[test]
+fn equal_letters_with_different_shadows() {
+    let texts = [r"{\pos(20,30)\shad3}a", r"{\pos(120,30)\shad8}a"];
+    let frame = render(PLAIN, &texts);
+    // The letters end at 29, 38 and at 129, 38.
+    assert_eq!(pixel(&frame, 31, 40), GREEN);
+    assert_eq!(pixel(&frame, 32, 41), [0; 4]);
+    assert_eq!(pixel(&frame, 136, 45), GREEN);
+    assert_eq!(pixel(&frame, 137, 46), [0; 4]);
+}
+
+#[test]
 fn see_through_letters_do_not_show_the_outline() {
     let frame = render("1,2,0,7,10,10,10", &[r"{\1a&HFF&}a"]);
     assert_eq!(pixel(&frame, 15, 14), [0; 4]);
@@ -224,6 +235,11 @@ fn clipping_with_a_drawing() {
     let frame = render(PLAIN, &[&format!(r"{{\iclip({square})}}ab")]);
     assert_eq!(bounds(&frame, WHITE), Some([11, 11, 29, 18]));
     assert_eq!(pixel(&frame, 17, 14), [0; 4]);
+    // The number makes the drawing smaller, down to nothing.
+    let frame = render(PLAIN, &[&format!(r"{{\clip(2,{square})}}ab")]);
+    assert_eq!(bounds(&frame, WHITE), Some([11, 11, 12, 18]));
+    let frame = render(PLAIN, &[&format!(r"{{\clip(0,{square})}}ab")]);
+    assert_eq!(bounds(&frame, WHITE), None);
 }
 
 #[test]
@@ -243,6 +259,8 @@ fn scrolling_text() {
     assert_eq!(with("Scroll down;0;100;100"), Some([96, 41, 104, 48]));
     // Only the rows from 54 to 90 are shown.
     assert_eq!(with("Scroll up;54;90;125"), Some([96, 54, 104, 58]));
+    // This is much too fast to see anything.
+    assert_eq!(with("Banner;0"), None);
 }
 
 #[test]
