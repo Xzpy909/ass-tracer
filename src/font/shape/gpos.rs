@@ -306,3 +306,133 @@ fn is_first_part(glyphs: &[Glyph], i: usize) -> bool {
 fn size(values: u16) -> usize {
     2 * (values & 0xff).count_ones() as usize
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::font::sample::{Sample, coverage, ligature, rules, table, words};
+
+    /// Where the glyphs of a text go: their advance and their shift. The
+    /// letters from "a" on are the glyphs from one on, and there are two marks
+    /// after "z". All are 1000 wide, except for the marks.
+    fn place(rule: (i32, i32, Vec<u8>), feature: &[u8; 4], text: &str) -> Vec<[f64; 3]> {
+        let mut font = Sample::new("abcdefghijklmnopqrstuvwxyz\u{301}\u{302}");
+        for mark in ['\u{301}', '\u{302}'] {
+            font = font.with_box(mark, [0, 700, 100, 800], 0);
+        }
+        let joined = rules(
+            b"latn",
+            &[(b"liga", &[0])],
+            vec![(4, 8, ligature(&[1, 2], 3).2)],
+        );
+        let places = rules(b"latn", &[(feature, &[0])], vec![rule]);
+        let font = font.with(b"GSUB", joined).with(b"GPOS", places);
+        let placed = font.place(text).into_iter();
+        placed
+            .map(|placed| [placed.advance, placed.x, placed.y])
+            .collect()
+    }
+
+    const NORMAL: [f64; 3] = [1000.0, 0.0, 0.0];
+
+    #[test]
+    fn single_glyphs() {
+        let one = table![1, coverage(&[4]), 0b0111, 10, 20, 30];
+        let moved = [1030.0, 10.0, 20.0];
+        assert_eq!(place((1, 0, one), b"kern", "dxd"), [moved, NORMAL, moved]);
+        // Each one can have its own values.
+        let several = table![2, coverage(&[4, 5]), 0b0100, 2, -30, 40];
+        let [first, second] = [970.0, 1040.0].map(|advance| [advance, 0.0, 0.0]);
+        assert_eq!(
+            place((1, 0, several), b"dist", "dex"),
+            [first, second, NORMAL]
+        );
+    }
+
+    #[test]
+    fn pairs() {
+        let set = || table![1, 5, -100];
+        let glyphs = || table![1, coverage(&[4]), 0b0100, 0, 1, set()];
+        let first = [900.0, 0.0, 0.0];
+        let placed = place((2, 0, glyphs()), b"kern", "deed");
+        assert_eq!(placed, [first, NORMAL, NORMAL, NORMAL]);
+        // The same with classes: both letters are in class one.
+        let classes = || words(&[1, 4, 2, 1, 1]);
+        let values = &[0, 0, 0, -100][..];
+        let by_class = table![
+            2,
+            coverage(&[4, 5]),
+            0b0100,
+            0,
+            classes(),
+            classes(),
+            2,
+            2,
+            values
+        ];
+        let placed = place((2, 0, by_class), b"kern", "dedx");
+        assert_eq!(placed, [first, first, NORMAL, NORMAL]);
+        // Marks in between do not matter if the flags say so.
+        let placed = place((2, 8, glyphs()), b"kern", "d\u{301}e");
+        assert_eq!((placed[0][0], placed[2][0]), (900.0, 1000.0));
+    }
+
+    fn anchor(x: i32, y: i32) -> Vec<u8> {
+        words(&[1, x, y])
+    }
+
+    #[test]
+    fn letters_that_connect() {
+        // The way in is at 100, 50, and the way out at 800, 150.
+        let rule = || table![1, coverage(&[4]), 1, anchor(100, 50), anchor(800, 150)];
+        let placed = place((3, 0, rule()), b"curs", "ddd");
+        let steps = [
+            [800.0, 0.0, 0.0],
+            [700.0, -100.0, 100.0],
+            [900.0, -100.0, 200.0],
+        ];
+        assert_eq!(placed, steps);
+        // With this flag, the last one is on the line.
+        let placed = place((3, 1, rule()), b"curs", "ddd");
+        assert_eq!([0, 1, 2].map(|i| placed[i][2]), [-200.0, -100.0, 0.0]);
+    }
+
+    #[test]
+    fn marks_on_letters() {
+        // The first mark belongs above, and the second one below. The points
+        // where they are attached are 50 away from their left side.
+        let marks = || {
+            let coverage = coverage(&[27, 28]);
+            let anchors = table![2, 0, anchor(50, 700), 1, anchor(50, 800)];
+            (coverage, anchors)
+        };
+        let points = || table![1, anchor(500, 710), anchor(400, 0)];
+        let (list, anchors) = marks();
+        let on_letters = table![1, list, coverage(&[4]), 2, anchors, points()];
+        let placed = place((4, 0, on_letters), b"mark", "d\u{301}\u{302}");
+        assert_eq!(placed[1], [0.0, -550.0, 10.0]);
+        assert_eq!(placed[2], [0.0, -650.0, -800.0]);
+
+        // The letters "a" and "b" become "c", which has points for both.
+        let (list, anchors) = marks();
+        let parts = [250, 750].map(|x| [anchor(x, 700), anchor(x, 0)]);
+        let [[a, b], [c, d]] = parts;
+        let points = table![1, table![2, a, b, c, d]];
+        let on_parts = table![1, list, coverage(&[3]), 2, anchors, points];
+        let rule = (5, 0, on_parts);
+        let x = |text: &str| place(rule.clone(), b"mark", text)[1][1];
+        assert_eq!(x("a\u{301}b"), 250.0 - 50.0 - 1000.0);
+        assert_eq!(x("ab\u{301}"), 750.0 - 50.0 - 1000.0);
+    }
+
+    #[test]
+    fn marks_on_marks() {
+        let marks = table![1, 0, anchor(50, 700)];
+        let points = table![1, anchor(50, 900)];
+        let rule = table![1, coverage(&[28]), coverage(&[27]), 1, marks, points];
+        let placed = place((6, 0, rule.clone()), b"mkmk", "d\u{301}\u{302}");
+        assert_eq!([placed[1][2], placed[2][2]], [0.0, 200.0]);
+        // It has to be right behind the other one.
+        let placed = place((6, 0, rule), b"mkmk", "d\u{302}\u{301}");
+        assert_eq!([placed[1][2], placed[2][2]], [0.0, 0.0]);
+    }
+}

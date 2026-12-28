@@ -194,3 +194,44 @@ pub(super) fn replace(font: &Font, rules: &mut Layout, buffer: &mut Buffer, opti
     let last = options.last_features(Engine::Myanmar);
     rules.stage(buffer, &[&presentation[..], &last].concat());
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::font::sample::{Sample, ligature, rules};
+
+    /// Shapes a text with a font that can turn the letter nga into the mark
+    /// "n".
+    fn shape(script: &[u8; 4], text: &str) -> String {
+        let chars =
+            "\u{1000}\u{1004}\u{102c}\u{102f}\u{1031}\u{1036}\u{1039}\u{103a}\u{103c}\u{25cc}n";
+        let font = Sample::new(chars);
+        let mark = ligature(&font.ids("\u{1004}\u{103a}\u{1039}"), font.id('n'));
+        let table = rules(script, &[(b"rphf", &[0])], vec![mark]);
+        font.with(b"GSUB", table).shape(text)
+    }
+
+    #[test]
+    fn parts_of_syllables_are_in_order() {
+        let shape = |text: &str| shape(b"mym2", text);
+        // The vowel e and the letter ra are on the left.
+        assert_eq!(shape("\u{1000}\u{1031}"), "\u{1031}\u{1000}");
+        assert_eq!(shape("\u{1000}\u{103c}"), "\u{103c}\u{1000}");
+        let shaped = shape("\u{1000}\u{103c}\u{1031}\u{102c}");
+        assert_eq!(shaped, "\u{1031}\u{103c}\u{1000}\u{102c}");
+        // The nga is a mark on the letter after it.
+        let shaped = shape("\u{1004}\u{103a}\u{1039}\u{1000}\u{1031}");
+        assert_eq!(shaped, "\u{1031}\u{1000}n");
+        // The dot above comes before a vowel below.
+        let shaped = shape("\u{1000}\u{102f}\u{1036}");
+        assert_eq!(shaped, "\u{1000}\u{1036}\u{102f}");
+        assert_eq!(shape("\u{1031}"), "\u{1031}\u{25cc}");
+    }
+
+    #[test]
+    fn old_fonts_have_other_rules() {
+        // Their authors put everything in order themselves.
+        let text = "\u{1000}\u{1031}";
+        assert_eq!(shape(b"mymr", text), text);
+        assert_eq!(shape(b"latn", text), text);
+    }
+}

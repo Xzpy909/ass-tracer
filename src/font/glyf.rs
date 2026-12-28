@@ -346,3 +346,147 @@ fn add_contour(points: &[(Point, bool)], path: &mut Path) {
         control = (!on_curve).then_some(p);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::font::sample::{Sample, words};
+    use crate::path::Segment;
+
+    fn p(x: f64, y: f64) -> Point {
+        Point { x, y }
+    }
+
+    /// A font with these glyphs, which all start as far to the left as their
+    /// points say. The first one has the number zero.
+    fn font(glyphs: &[Vec<u8>]) -> Font {
+        let (mut glyf, mut loca, mut hmtx) = (Vec::new(), words(&[0]), Vec::new());
+        for glyph in glyphs {
+            glyf.extend(glyph);
+            glyf.resize(glyf.len().next_multiple_of(2), 0);
+            loca.extend(words(&[glyf.len() as i32 / 2]));
+            hmtx.extend([&words(&[1000])[..], &glyph[2..4]].concat());
+        }
+        let chars = &"abcdefgh"[1..glyphs.len()];
+        let sample = Sample::new(chars).with(b"glyf", glyf);
+        sample.with(b"loca", loca).with(b"hmtx", hmtx).font()
+    }
+
+    fn outline(font: &Font, glyph: u16) -> Vec<Segment> {
+        font.glyf_outline(glyph).unwrap().0.segments
+    }
+
+    /// A triangle from 100 to 200 on both axes.
+    fn triangle() -> Vec<u8> {
+        let mut glyph = words(&[1, 100, 100, 200, 200, 2, 0]);
+        // Steps to the right are bytes, and so is the first one up. The last
+        // one is not.
+        glyph.extend([0x37, 0x33, 0x11, 100, 100, 100]);
+        glyph.extend(words(&[100]));
+        glyph
+    }
+
+    #[test]
+    fn points_have_steps_of_different_sizes() {
+        let font = font(&[triangle()]);
+        let [a, b, c] = [p(100.0, 100.0), p(200.0, 100.0), p(200.0, 200.0)];
+        let outline = outline(&font, 0);
+        assert_eq!(outline[0], Segment::Move(a));
+        assert_eq!(outline[1..], [a, b, c, a].map(Segment::Line));
+        assert!(font.glyf_outline(1).is_none());
+    }
+
+    #[test]
+    fn curves_between_control_points() {
+        // All four corners are control points, with one flag for all. The
+        // curve goes through the middle of the edges.
+        let mut circle = words(&[1, 0, 0, 200, 200, 3, 0]);
+        circle.extend([0x08, 3]);
+        circle.extend(words(&[0, 200, 0, -200, 0, 0, 200, 0]));
+        let curve = |a, b| Segment::Quad(a, b);
+        let font = font(&[circle]);
+        let expected = [
+            Segment::Move(p(0.0, 100.0)),
+            curve(p(0.0, 0.0), p(100.0, 0.0)),
+            curve(p(200.0, 0.0), p(200.0, 100.0)),
+            curve(p(200.0, 200.0), p(100.0, 200.0)),
+            curve(p(0.0, 200.0), p(0.0, 100.0)),
+        ];
+        assert_eq!(outline(&font, 0), expected);
+    }
+
+    #[test]
+    fn glyphs_made_of_others() {
+        const HALF: i32 = 0x2000;
+        let whole = |parts: &[i32]| [words(&[-1, 100, 0, 0, 0]), words(parts)].concat();
+        let [more, words_too] = [HAS_MORE, WORDS].map(i32::from);
+        let [is_offset, scale, matrix] = [IS_OFFSET, HAS_SCALE, HAS_MATRIX].map(i32::from);
+        let scaled = i32::from(SCALES_OFFSET);
+        let font = font(&[
+            triangle(),
+            // As it is, and then half as large and moved.
+            whole(&[
+                more | words_too | is_offset,
+                0,
+                0,
+                0,
+                words_too | is_offset | scale,
+                0,
+                300,
+                -10,
+                HALF,
+            ]),
+            // The offset can be made smaller too.
+            whole(&[words_too | is_offset | scale | scaled, 0, 300, -10, HALF]),
+            // The first point of the second one is on the last of the first.
+            whole(&[more | is_offset, 0, 0, 0, 0, 0x0200]),
+            // Turned by 90 degrees.
+            whole(&[
+                words_too | is_offset | matrix,
+                0,
+                0,
+                0,
+                0,
+                0x4000,
+                -0x4000,
+                0,
+            ]),
+            // Itself.
+            whole(&[is_offset, 5, 0]),
+        ]);
+        let starts = |glyph: u16| -> Vec<Point> {
+            let segments = outline(&font, glyph).into_iter();
+            let start = |segment| match segment {
+                Segment::Move(p) => Some(p),
+                _ => None,
+            };
+            segments.filter_map(start).collect()
+        };
+        assert_eq!(starts(1), [p(100.0, 100.0), p(350.0, 40.0)]);
+        assert_eq!(starts(2), [p(200.0, 45.0)]);
+        assert_eq!(starts(3), [p(100.0, 100.0), p(200.0, 200.0)]);
+        assert_eq!(starts(4), [p(-100.0, 100.0)]);
+        assert_eq!(starts(5), []);
+    }
+
+    #[test]
+    fn the_space_on_the_left_counts() {
+        let sample = Sample::new("a").with(b"hmtx", words(&[1000, 0, 1000, 150]));
+        let start = Segment::Move(p(150.0, 0.0));
+        assert_eq!(outline(&sample.font(), 1)[0], start);
+    }
+
+    #[test]
+    fn broken_glyphs() {
+        // The second contour would end before the first one.
+        let with_two = |last: i32| {
+            let mut glyph = triangle();
+            glyph.splice(12..12, words(&[last]));
+            simple(&glyph, 2)
+        };
+        assert!(with_two(1).is_none());
+        // An empty one does no harm.
+        assert_eq!(with_two(2).unwrap().ends, [2, 2]);
+        assert!(simple(&triangle()[..18], 1).is_none());
+    }
+}

@@ -112,3 +112,53 @@ impl Subtable<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::font::sample::{Sample, table, words};
+
+    /// The advances and shifts of letters, which are 1000 wide.
+    fn place(kern: Vec<u8>, text: &str) -> Vec<[f64; 2]> {
+        let font = Sample::new("abc\u{5d0}\u{5d1}\u{301}").with(b"kern", kern);
+        let placed = font.place(text).into_iter();
+        placed.map(|placed| [placed.advance, placed.x]).collect()
+    }
+
+    #[test]
+    fn pairs() {
+        // The first letter is closer to the second one, and the first letter
+        // of Hebrew is on the right of the second one.
+        let pairs = &[2, 0, 0, 0, 1, 2, -200, 5, 4, 100][..];
+        let modern = table![0, 1, 0, 34, 1, pairs];
+        let old = table![1, 0, 0, 1, 0, 36, 0, 0, pairs];
+        for kern in [modern, old] {
+            let both_sides = [[900.0, 0.0], [900.0, -100.0], [1000.0, 0.0]];
+            assert_eq!(place(kern.clone(), "abb"), both_sides);
+            assert_eq!(place(kern.clone(), "a\u{301}b")[2], [900.0, -100.0]);
+            let hebrew = place(kern, "\u{5d0}\u{5d1}");
+            assert_eq!(hebrew, [[1050.0, 50.0], [1050.0, 0.0]]);
+        }
+    }
+
+    #[test]
+    fn classes() {
+        // One row for "b", and one column for "c". The numbers are places in
+        // the table.
+        let head = words(&[0, 42, 0x0201, 4, 22, 32, 14]);
+        let values = words(&[0, 0, 0, -200]);
+        let left = words(&[1, 3, 14, 18, 14]);
+        let right = words(&[1, 3, 0, 0, 2]);
+        let table = [head, values, left, right].concat();
+        let kern = [words(&[0, 1]), table].concat();
+        assert_eq!(place(kern.clone(), "bc"), [[900.0, 0.0], [900.0, -100.0]]);
+        assert_eq!(place(kern, "ac"), [[1000.0, 0.0]; 2]);
+    }
+
+    #[test]
+    fn some_tables_are_not_for_this() {
+        // This one is for vertical text.
+        let pairs = &[1, 0, 0, 0, 1, 2, -200][..];
+        let kern = table![0, 1, 0, 28, 0, pairs];
+        assert_eq!(place(kern, "ab"), [[1000.0, 0.0]; 2]);
+    }
+}

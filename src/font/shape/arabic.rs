@@ -239,6 +239,7 @@ fn use_ligatures(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::font::sample::{Sample, coverage, ligature, rules, table};
 
     fn shapes(before: &str, text: &str, after: &str) -> Vec<&'static str> {
         let chars = |s: &str| s.chars().collect::<Vec<char>>();
@@ -306,5 +307,41 @@ mod tests {
             order("\u{651}\u{650}\u{655}\u{653}"),
             "\u{655}\u{651}\u{650}\u{653}"
         );
+    }
+    #[test]
+    fn fonts_have_rules_for_shapes() {
+        // The letter beh, and its shapes with the names of the features.
+        let font = Sample::new("\u{628}sbme\u{64e}L");
+        let shape = |new: char| (1, 0, table![2, coverage(&[1]), 1, font.id(new)]);
+        let mut lookups = ['s', 'b', 'm', 'e'].map(shape).to_vec();
+        let (kind, _, both) = ligature(&font.ids("be"), font.id('L'));
+        lookups.push((kind, 8, both));
+        let features: [(&[u8; 4], &[i32]); 5] = [
+            (b"isol", &[0]),
+            (b"init", &[1]),
+            (b"medi", &[2]),
+            (b"fina", &[3]),
+            (b"rlig", &[4]),
+        ];
+        let table = rules(b"arab", &features, lookups);
+        let font = font.clone().with(b"GSUB", table);
+        assert_eq!(font.shape("\u{628}"), "s");
+        assert_eq!(font.shape("\u{628}\u{628}\u{628}"), "bme");
+        // Two of them are one glyph, whatever is in between.
+        assert_eq!(font.shape("\u{628}\u{64e}\u{628}"), "L\u{64e}");
+    }
+
+    #[test]
+    fn old_fonts_have_characters_for_shapes() {
+        // Beh, lam and alef, and what Unicode has for their shapes.
+        let chars =
+            "\u{628}\u{644}\u{627}\u{fe91}\u{fe92}\u{fe90}\u{fedf}\u{fee0}\u{fe8e}\u{fefb}\u{fefc}";
+        let font = Sample::new(chars);
+        let beh = "\u{628}";
+        assert_eq!(font.shape(beh), beh);
+        assert_eq!(font.shape(&beh.repeat(3)), "\u{fe91}\u{fe92}\u{fe90}");
+        // Lam and alef are always written together.
+        assert_eq!(font.shape("\u{644}\u{627}"), "\u{fefb}");
+        assert_eq!(font.shape("\u{628}\u{644}\u{627}"), "\u{fe91}\u{fefc}");
     }
 }

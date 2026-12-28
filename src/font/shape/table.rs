@@ -9,9 +9,15 @@ use crate::font::reader::{slice, u16_at, u32_at};
 use crate::font::variations::{self, Changes};
 use crate::font::{compare_range, search};
 
-/// Limits for broken or hostile fonts.
-const MAX_STEPS: u32 = 1_000_000;
+/// Limits for broken or hostile fonts: how much is done for one text, for each
+/// of its characters, and at most.
+const STEPS: usize = 50_000;
+const STEPS_PER_CHARACTER: usize = 10_000;
+const MAX_STEPS: usize = 1_000_000;
 const MAX_DEPTH: u8 = 16;
+/// The most features of one script, and lookups of one feature.
+const MAX_FEATURES: usize = 1024;
+const MAX_LOOKUPS: usize = 4096;
 /// The longest sequence that a rule can look for.
 const MAX_LENGTH: usize = 64;
 /// How many times longer the text can get.
@@ -319,7 +325,8 @@ pub(super) struct Layout<'a> {
     changes: Option<Changes<'a>>,
     /// How long the text was before the current lookup.
     length: usize,
-    steps: u32,
+    /// How much can still be done.
+    steps: usize,
     random: u32,
 }
 
@@ -361,12 +368,15 @@ impl<'a> Sequence<'a> {
 }
 
 impl<'a> Layout<'a> {
+    /// The place is the one of a form of a variable font. The length of the
+    /// text decides how much can be done.
     pub(super) fn new(
         table: &'a [u8],
         lookups: &'a Lookups,
         is_gpos: bool,
         script: [u8; 4],
         place: &[f64],
+        length: usize,
     ) -> Self {
         let mut layout = Self {
             table,
@@ -377,8 +387,8 @@ impl<'a> Layout<'a> {
             features: Vec::new(),
             used: Vec::new(),
             changes: None,
-            length: 0,
-            steps: 0,
+            length,
+            steps: (STEPS + STEPS_PER_CHARACTER * length).min(MAX_STEPS),
             random: 1,
         };
         let _ = layout.find_features(script, place);
@@ -399,8 +409,8 @@ impl<'a> Layout<'a> {
 
     /// Counts what is done, so that it ends at some point.
     pub(super) fn step(&mut self) -> Option<()> {
-        self.steps += 1;
-        (self.steps <= MAX_STEPS).then_some(())
+        self.steps = self.steps.checked_sub(1)?;
+        Some(())
     }
 
     /// A number that is hard to guess, but always the same for the same text.
@@ -445,7 +455,7 @@ impl<'a> Layout<'a> {
         {
             self.features.push((*b"rlig", table));
         }
-        let count = usize::from(u16_at(system, 4)?);
+        let count = usize::from(u16_at(system, 4)?).min(MAX_FEATURES);
         let indices = (0..count).map_while(|i| u16_at(system, 6 + 2 * i));
         self.features.extend(indices.filter_map(feature));
         Some(())
@@ -458,10 +468,11 @@ impl<'a> Layout<'a> {
     /// The numbers of the lookups of a feature.
     pub(super) fn lookups(&self, tag: &[u8; 4]) -> impl Iterator<Item = u16> {
         let features = self.features.iter().filter(move |(other, _)| other == tag);
-        features.flat_map(|(_, table)| {
+        let lookups = features.flat_map(|(_, table)| {
             let count = usize::from(u16_at(table, 2).unwrap_or(0));
             (0..count).map_while(|i| u16_at(table, 4 + 2 * i))
-        })
+        });
+        lookups.take(MAX_LOOKUPS)
     }
 
     fn lookup(&self, index: u16) -> Option<&'a Lookup> {
@@ -932,4 +943,71 @@ fn language(script: [u8; 4]) -> Option<[u8; 4]> {
         b"tibt" => *b"TIB ",
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::font::sample::{self, Sample, far, ligature, rules, table, words};
+
+    #[test]
+    fn lists_of_glyphs() {
+        let lists = [
+            sample::coverage(&[3, 4, 5, 9]),
+            words(&[2, 2, 3, 5, 0, 9, 9, 3]),
+        ];
+        for list in lists {
+            let places = [2, 3, 5, 6, 9, 10].map(|glyph| coverage(&list, glyph));
+            assert_eq!(places, [None, Some(0), Some(2), None, Some(3), None]);
+        }
+        let classes = [
+            words(&[1, 3, 4, 1, 2, 0, 1]),
+            words(&[2, 3, 3, 3, 1, 4, 4, 2, 6, 6, 1]),
+        ];
+        for list in classes {
+            let classes = [2, 3, 4, 5, 6, 7].map(|glyph| class(&list, glyph));
+            assert_eq!(classes, [0, 1, 2, 0, 1, 0]);
+        }
+    }
+
+    #[test]
+    fn rules_skip_some_marks() {
+        // The font knows two marks of different classes, and one set with the
+        // second one. The letters are a ligature if there is nothing between.
+        let shape = |flags: i32, text: &str| {
+            let font = Sample::new("abz\u{301}\u{302}");
+            let sets = table![1, 1, far(sample::coverage(&[5]))];
+            let kinds = words(&[1, 1, 5, 1, 1, 1, 3, 3]);
+            let classes = words(&[1, 4, 2, 1, 2]);
+            let gdef = table![1, 2, kinds, 0, 0, classes, sets];
+            let (kind, _, rule) = ligature(&[1, 2], 3);
+            let table = rules(b"latn", &[(b"liga", &[0])], vec![(kind, flags, rule)]);
+            font.with(b"GDEF", gdef).with(b"GSUB", table).shape(text)
+        };
+        let [first, second] = ["a\u{301}b", "a\u{302}b"];
+        assert_eq!(shape(0, first), first);
+        assert_eq!(shape(8, first), "z\u{301}");
+        // Only marks of one class matter.
+        assert_eq!(shape(0x100, first), first);
+        assert_eq!(shape(0x100, second), "z\u{302}");
+        // Only marks in the set do.
+        assert_eq!(shape(0x10, first), "z\u{301}");
+        assert_eq!(shape(0x10, second), second);
+    }
+
+    #[test]
+    fn scripts_and_their_rules() {
+        let other = || vec![(1, 0, table![1, sample::coverage(&[1]), 1])];
+        let shape = |script: &[u8; 4], feature: &[u8; 4], text: &str| {
+            let table = rules(script, &[(feature, &[0])], other());
+            Sample::new("abc").with(b"GSUB", table).shape(text)
+        };
+        assert_eq!(shape(b"latn", b"ccmp", "ac"), "bc");
+        assert_eq!(shape(b"DFLT", b"ccmp", "ac"), "bc");
+        assert_eq!(shape(b"cyrl", b"ccmp", "ac"), "ac");
+        // Features that nobody asked for.
+        assert_eq!(shape(b"latn", b"smcp", "ac"), "ac");
+        assert_eq!(tags(*b"deva"), [*b"dev3", *b"dev2", *b"deva"]);
+        assert_eq!(tags(*b"grek"), [*b"grek"]);
+    }
 }

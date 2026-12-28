@@ -120,3 +120,82 @@ impl Font {
         slant + difference as u16
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::font::sample::{Sample, names, words};
+
+    /// Adds a font that has some characters. Its number is what comes back.
+    fn add(set: &mut FontSet, chars: &str, family: &str, weight: i32, is_italic: bool) -> usize {
+        let mut os2 = vec![0; 78];
+        os2[4..6].copy_from_slice(&words(&[weight]));
+        let style = i32::from(is_italic) | i32::from(weight >= 700) << 5;
+        os2[62..64].copy_from_slice(&words(&[style]));
+        os2[74..78].copy_from_slice(&words(&[800, 200]));
+        let full = format!("{family} {weight}");
+        let font = Sample::new(chars)
+            .with(b"OS/2", os2)
+            .with(b"name", names(&[(3, 1, family), (3, 4, &full)]));
+        assert_eq!(set.add(&font.data()), 1);
+        set.fonts.len() - 1
+    }
+
+    fn first(set: &mut FontSet, name: &str, weight: u16, italic: bool) -> usize {
+        let family = set.family(name);
+        let wanted = Wanted {
+            family,
+            weight,
+            italic,
+        };
+        set.order(wanted)[0]
+    }
+
+    #[test]
+    fn the_font_that_fits_best() {
+        let mut set = FontSet::default();
+        let light = add(&mut set, "a", "Moonforge", 300, false);
+        let normal = add(&mut set, "a", "Moonforge", 400, false);
+        let italic = add(&mut set, "a", "Moonforge", 400, true);
+        let bold = add(&mut set, "a", "Moonforge", 700, false);
+        let other = add(&mut set, "a", "Calypso", 400, false);
+        assert_eq!(first(&mut set, "Moonforge", 400, false), normal);
+        assert_eq!(first(&mut set, "MOONFORGE", 400, true), italic);
+        assert_eq!(first(&mut set, "Moonforge", 700, false), bold);
+        assert_eq!(first(&mut set, "Moonforge", 100, false), light);
+        assert_eq!(first(&mut set, "Calypso", 700, true), other);
+        // The name of a single font leaves no choice.
+        assert_eq!(first(&mut set, "Moonforge 300", 900, true), light);
+        // The weight matters more than the slope.
+        assert_eq!(first(&mut set, "Moonforge", 700, true), bold);
+    }
+
+    #[test]
+    fn other_fonts_help_out() {
+        let mut set = FontSet::default();
+        let first_one = add(&mut set, "ab", "Moonforge", 400, false);
+        let second = add(&mut set, "ac", "Calypso", 400, false);
+        assert_eq!(first(&mut set, "Whiplash", 400, false), first_one);
+        set.set_default("calypso");
+        assert_eq!(first(&mut set, "Whiplash", 400, false), second);
+        // Characters come from the first font that has them.
+        let wanted = Wanted {
+            family: set.family("Whiplash"),
+            weight: 400,
+            italic: false,
+        };
+        let order = set.order(wanted);
+        let found = ['a', 'b', 'c', 'd'].map(|c| set.find(&order, c));
+        assert_eq!(found, [second, first_one, second, second].map(Some));
+        assert_eq!(set.find(&[], 'a'), None);
+    }
+
+    #[test]
+    fn vertical_text_has_a_sign() {
+        let mut set = FontSet::default();
+        let font = add(&mut set, "a", "Moonforge", 400, false);
+        let [normal, vertical] = ["Moonforge", "@Moonforge"].map(|name| set.family(name));
+        assert!(!set.is_vertical(normal) && set.is_vertical(vertical));
+        assert_eq!(first(&mut set, "@Moonforge", 400, false), font);
+    }
+}

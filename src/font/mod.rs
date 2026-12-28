@@ -8,6 +8,8 @@ mod cmap;
 mod glyf;
 mod names;
 mod reader;
+#[cfg(test)]
+mod sample;
 mod set;
 mod shape;
 mod variations;
@@ -478,5 +480,261 @@ fn compare_range<T: Ord>(range: &RangeInclusive<T>, number: &T) -> Ordering {
         Ordering::Greater
     } else {
         Ordering::Equal
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sample::{Sample, coverage, far, rules, table, words};
+    use super::*;
+
+    /// A table with numbers at some places.
+    fn sparse(len: usize, values: &[(usize, i32)]) -> Vec<u8> {
+        let mut table = vec![0; len];
+        for (at, value) in values {
+            table[*at..at + 2].copy_from_slice(&words(&[*value]));
+        }
+        table
+    }
+
+    #[test]
+    fn collections_have_several_fonts() {
+        // The same font twice. Its offsets count from the start of the file.
+        let mut font = Sample::new("a").data();
+        for i in 0..usize::from(u16_at(&font, 4).unwrap()) {
+            let at = 12 + 16 * i + 8;
+            let offset = u32_at(&font, at).unwrap() + 20;
+            font[at..at + 4].copy_from_slice(&offset.to_be_bytes());
+        }
+        let head = [b"ttcf", &words(&[1, 0, 0, 2, 0, 20, 0, 20])[..]].concat();
+        let fonts = Font::load(&[head, font].concat());
+        assert_eq!(fonts.len(), 2);
+        assert!(fonts.iter().all(|font| font.glyph('a') == Some(1)));
+        assert!(Font::load(b"ttcf").is_empty());
+        assert!(Font::load(b"wOF2 and nothing else").is_empty());
+    }
+
+    #[test]
+    fn measures() {
+        let plain = Sample::new("a").font();
+        assert_eq!((plain.ascent, plain.descent), (800.0, 200.0));
+        assert_eq!((plain.weight, plain.is_bold), (400, false));
+        assert_eq!((plain.underline, plain.strike_out), (None, None));
+        // What is for Windows comes first.
+        let os2 = [
+            (4, 7),
+            (26, 60),
+            (28, 300),
+            (62, 1 << 5),
+            (74, 900),
+            (76, 250),
+        ];
+        let post = [(8, -100), (10, 50)];
+        let font = Sample::new("a")
+            .with(b"OS/2", sparse(78, &os2))
+            .with(b"post", sparse(32, &post))
+            .font();
+        assert_eq!((font.ascent, font.descent), (900.0, 250.0));
+        assert_eq!((font.weight, font.is_bold), (700, true));
+        assert_eq!(font.underline, Some((-100.0, 50.0)));
+        assert_eq!(font.strike_out, Some((300.0, 60.0)));
+        // Other fonts are made bold and leaning if they have to.
+        assert_eq!((plain.bolder(700), font.bolder(900)), (1000.0 / 64.0, 0.0));
+        assert_eq!((plain.slant(false), plain.slant(true)), (0.0, SLANT));
+    }
+
+    #[test]
+    fn letters_of_vertical_text() {
+        let corner = Point { x: 100.0, y: 700.0 };
+        let font = Sample::new("a").font();
+        assert_eq!(font.height(1), 1000.0);
+        assert_eq!(font.laid_down(1, corner), Point { x: 300.0, y: 100.0 });
+        // The lowest point of letters can be below the baseline.
+        let os2 = sparse(78, &[(68, 880), (70, -120)]);
+        let sizes = sparse(36, &[(34, 1)]);
+        let font = Sample::new("a")
+            .with(b"OS/2", os2)
+            .with(b"vhea", sizes)
+            .with(b"vmtx", words(&[900, 0]))
+            .font();
+        assert_eq!(font.height(1), 900.0);
+        assert_eq!(font.laid_down(1, corner), Point { x: 80.0, y: -20.0 });
+    }
+
+    /// The number one in tables.
+    const ONE: i32 = 0x4000;
+
+    /// Two forms of a font. In the heavier one, the right side of the first
+    /// letter moves by 250.
+    fn variable(chars: &str) -> Sample {
+        let mut fvar = words(&[1, 0, 16, 2, 1, 20, 2, 8]);
+        fvar.extend(b"wght");
+        fvar.extend(words(&[400, 0, 400, 0, 900, 0, 0, 0]));
+        fvar.extend(words(&[256, 0, 400, 0, 257, 0, 900, 0]));
+        // Four points come after those of the glyph, for its size.
+        let mut glyph = words(&[1, 10, 20, 0xa000, ONE]);
+        glyph.extend([0, 0x47]);
+        glyph.extend(words(&[0, 250, 250, 0, 0, 250, 0, 0]));
+        glyph.extend([0x87, 0]);
+        let end = glyph.len() as i32 / 2;
+        let gvar = table![1, 0, 1, 0, far(vec![]), 2, 0, far(glyph), 0, 0, end];
+        // The line below is thicker, and letters are closer together.
+        let store = |change: i32| {
+            let regions = words(&[1, 1, 0, ONE, ONE]);
+            table![1, far(regions), 1, far(words(&[1, 1, 1, 0, change]))]
+        };
+        let mvar = table![1, 0, 0, 8, 1, store(20), b"unds", 0, 0];
+        let gdef = table![1, 3, 0, 0, 0, 0, 0, far(store(-50))];
+        let device = words(&[0, 0, 0x8000]);
+        let closer = table![1, coverage(&[1]), 0x0044, -100, device];
+        let gpos = rules(b"latn", &[(b"kern", &[0])], vec![(1, 0, closer)]);
+        let names = [(3, 1, "Moonforge"), (3, 256, "Regular"), (3, 257, "Heavy")];
+        Sample::new(chars)
+            .with(b"fvar", fvar)
+            .with(b"gvar", gvar)
+            .with(b"MVAR", mvar)
+            .with(b"GDEF", gdef)
+            .with(b"GPOS", gpos)
+            .with(b"post", sparse(32, &[(8, -100), (10, 50)]))
+            .with(b"name", sample::names(&names))
+    }
+
+    fn options(script: [u8; 4]) -> Options {
+        Options {
+            right_to_left: crate::unicode::is_right_to_left(script) == Some(true),
+            script,
+            ligatures: true,
+            kerning: true,
+            vertical: false,
+        }
+    }
+
+    #[test]
+    fn variable_fonts() {
+        let sample = variable("a");
+        let fonts = Font::load(&sample.data());
+        assert_eq!(fonts.len(), 2);
+        let numbers = |font: &Font| {
+            let edge = font.outline(1).bounds(false).unwrap().max.x;
+            let placed = font.shape(&[], &['a'], &[], options(*b"latn"));
+            let thickness = font.underline.unwrap().1;
+            (
+                font.weight,
+                edge,
+                font.width(1),
+                placed[0].advance,
+                thickness,
+            )
+        };
+        assert_eq!(numbers(&fonts[0]), (400, 900.0, 1000.0, 900.0, 50.0));
+        assert_eq!(numbers(&fonts[1]), (900, 1150.0, 1250.0, 1100.0, 70.0));
+        let meaning = fonts[1].names.meaning("moonforge heavy", false);
+        assert_eq!(meaning, names::Called::Exactly);
+        // The widths can have changes of their own, which are faster to read.
+        let list = words(&[2, 1, 1, 0, 0, 125]);
+        let store = table![1, far(words(&[1, 1, 0, ONE, ONE])), 1, far(list)];
+        let hvar = table![1, 0, far(store), 0, 0];
+        let fonts = Font::load(&sample.with(b"HVAR", hvar).data());
+        assert_eq!(fonts[1].width(1), 1125.0);
+    }
+
+    /// Damages fonts with all kinds of tables. Nothing may panic or hang.
+    #[test]
+    fn damaged_fonts() {
+        let two = || coverage(&[1, 2]);
+        let point = |x: i32| words(&[1, x, 700]);
+        let replacements = vec![
+            (1, 0, table![2, two(), 2, 3, 4]),
+            (2, 0, table![1, two(), 2, table![2, 1, 3], table![0]]),
+            (3, 0, table![1, two(), 2, table![2, 1, 3], table![1, 4]]),
+            (
+                4,
+                8,
+                table![1, two(), 2, table![1, table![3, 2, 2]], table![0]],
+            ),
+            (5, 0, table![3, 2, 1, two(), coverage(&[3]), 0, 0]),
+            (6, 0, table![3, 1, two(), 1, two(), 1, two(), 2, 0, 1, 0, 2]),
+            (7, 0, table![1, 1, far(table![1, two(), 1])]),
+            (8, 0x10, table![1, two(), 1, two(), 1, two(), 2, 3, 4]),
+        ];
+        let marks = || table![2, 0, point(50), 0, point(60)];
+        let bases = table![2, point(500), point(400)];
+        let parts = table![2, table![2, point(1), point(2)], table![1, point(3)]];
+        let classes = || words(&[1, 1, 2, 1, 1]);
+        let places = vec![
+            (
+                1,
+                0,
+                table![1, two(), 0x0055, 10, 20, words(&[0, 0, 0x8000]), 0],
+            ),
+            (
+                2,
+                0,
+                table![2, two(), 4, 0, classes(), classes(), 2, 2, 1, 2, 3, 4],
+            ),
+            (
+                3,
+                1,
+                table![1, two(), 2, point(1), point(2), point(3), point(4)],
+            ),
+            (4, 0, table![1, two(), coverage(&[3, 4]), 1, marks(), bases]),
+            (5, 0, table![1, two(), coverage(&[3, 4]), 1, marks(), parts]),
+            (6, 0x100, table![1, two(), two(), 1, marks(), marks()]),
+            (7, 0, table![3, 2, 1, two(), coverage(&[3]), 0, 0]),
+            (8, 0, table![3, 1, two(), 1, two(), 1, two(), 1, 0, 0]),
+        ];
+        let texts = [
+            (b"latn", b"latn", "ab\u{301}a\u{e9}1\u{2044}2"),
+            (b"arab", b"arab", "\u{628}\u{64e}\u{628}\u{644}\u{627}"),
+            (
+                b"deva",
+                b"dev2",
+                "\u{930}\u{94d}\u{915}\u{94d}\u{930}\u{93f}\u{902}",
+            ),
+            (b"khmr", b"khmr", "\u{1780}\u{17d2}\u{179a}\u{17c4}\u{17c1}"),
+            (
+                b"mymr",
+                b"mym2",
+                "\u{1004}\u{103a}\u{1039}\u{1000}\u{1031}\u{1036}",
+            ),
+            (b"java", b"java", "\u{a98f}\u{a9c0}\u{a9ab}\u{a9ba}\u{a9b6}"),
+            (b"hang", b"hang", "\u{1112}\u{1161}\u{11ab}한"),
+            (b"thai", b"thai", "\u{e01}\u{e49}\u{e33}"),
+        ];
+        let features: [(&[u8; 4], &[i32]); 6] = [
+            (b"ccmp", &[0, 1, 6]),
+            (b"rphf", &[3]),
+            (b"init", &[5, 7]),
+            (b"liga", &[2, 3, 4, 5]),
+            (b"kern", &[0, 1, 2, 7]),
+            (b"mark", &[3, 4, 5, 6]),
+        ];
+        let mut random = sample::random();
+        for (script, name, text) in texts {
+            let chars: Vec<char> = text.chars().collect();
+            let good = variable(text)
+                .with(b"GSUB", rules(name, &features, replacements.clone()))
+                .with(b"GPOS", rules(name, &features, places.clone()))
+                .with(
+                    b"kern",
+                    table![0, 1, 0, 28, 1, &[1, 0, 0, 0, 1, 2, -200][..]],
+                )
+                .data();
+            for _ in 0..300 {
+                let mut data = good.clone();
+                for _ in 0..=random(5) {
+                    let at = random(data.len());
+                    data[at] = random(256) as u8;
+                }
+                data.truncate(good.len() - random(20) * random(20));
+                for font in Font::load(&data) {
+                    font.shape(&[], &chars, &[], options(*script));
+                    for glyph in 0..5 {
+                        font.outline(glyph);
+                        font.height(glyph);
+                    }
+                }
+            }
+        }
     }
 }

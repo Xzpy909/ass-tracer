@@ -315,3 +315,112 @@ fn order_hebrew(marks: &mut [Glyph]) {
         marks.swap(i + 1, i + 2);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::font::sample::{Sample, coverage, far, rules, table, words};
+
+    fn clusters(text: &str) -> Vec<usize> {
+        let chars: Vec<char> = text.chars().collect();
+        letters(&chars).iter().map(|glyph| glyph.cluster).collect()
+    }
+
+    #[test]
+    fn what_belongs_together() {
+        assert_eq!(clusters("ae\u{301}\u{323}b"), [0, 1, 1, 1, 4]);
+        // Two flags, a picture with a colour, and two that are joined.
+        assert_eq!(
+            clusters("\u{1f1ed}\u{1f1fa}\u{1f1e9}\u{1f1ea}"),
+            [0, 0, 2, 2]
+        );
+        assert_eq!(clusters("\u{1f44b}\u{1f3fd}a"), [0, 0, 2]);
+        assert_eq!(
+            clusters("\u{1f469}\u{200d}\u{1f680}\u{1f680}"),
+            [0, 0, 0, 3]
+        );
+        assert_eq!(clusters("a\u{200d}b"), [0, 0, 2]);
+    }
+
+    #[test]
+    fn marks_stay_behind_their_letters() {
+        let mut glyphs = letters(&['a', '\u{301}', '\u{323}', 'b']);
+        reverse(&mut glyphs);
+        let chars: String = glyphs.iter().map(|glyph| glyph.c).collect();
+        assert_eq!(chars, "ba\u{301}\u{323}");
+    }
+
+    #[test]
+    fn fractions() {
+        // Digits become the letter after them in front of the slash, and
+        // another one behind it.
+        let digits = || coverage(&[1, 2, 3]);
+        let lookups = [3, 6].map(|by| (1, 0, table![1, digits(), by]));
+        let table = rules(
+            b"latn",
+            &[(b"numr", &[0]), (b"dnom", &[1])],
+            lookups.to_vec(),
+        );
+        let font = Sample::new("123abcxyz\u{2044}/ ").with(b"GSUB", table);
+        assert_eq!(font.shape("12\u{2044}3 1"), "ab\u{2044}z 1");
+        assert_eq!(font.shape("12/3"), "12/3");
+        assert_eq!(font.shape("\u{2044}3"), "\u{2044}3");
+    }
+
+    #[test]
+    fn vowels_that_look_like_others() {
+        let separated = |text: &str| -> String {
+            let mut glyphs = letters(&text.chars().collect::<Vec<_>>());
+            separate_vowels(&mut glyphs);
+            glyphs.iter().map(|glyph| glyph.c).collect()
+        };
+        assert_eq!(separated("\u{905}\u{93e}"), "\u{905}\u{25cc}\u{93e}");
+        assert_eq!(separated("\u{905}\u{93f}"), "\u{905}\u{93f}");
+        let ra = "\u{930}\u{94d}";
+        assert_eq!(
+            separated(&format!("{ra}\u{907}")),
+            format!("{ra}\u{25cc}\u{907}")
+        );
+        assert_eq!(separated("\u{94d}\u{907}"), "\u{94d}\u{907}");
+    }
+
+    #[test]
+    fn letters_with_marks() {
+        // The font decides whether they are one character or two.
+        let whole = Sample::new("e\u{e9}\u{1eb9}\u{1ec7}");
+        assert_eq!(whole.shape("e\u{301}\u{e9}"), "\u{e9}\u{e9}");
+        assert_eq!(whole.shape("e\u{323}\u{302}"), "\u{1ec7}");
+        let parts = Sample::new("e\u{301}\u{302}\u{323}");
+        assert_eq!(parts.shape("\u{e9}"), "e\u{301}");
+        assert_eq!(parts.shape("\u{1ec7}"), "e\u{323}\u{302}");
+        // What is below comes first, but marks on the same side stay as they
+        // are.
+        assert_eq!(parts.shape("e\u{301}\u{323}"), "e\u{323}\u{301}");
+        assert_eq!(parts.shape("e\u{302}\u{301}"), "e\u{302}\u{301}");
+        // Another character with the same meaning.
+        assert_eq!(Sample::new("\u{3a9}").shape("\u{2126}"), "\u{3a9}");
+        assert_eq!(Sample::new("a").shape("\u{e9}"), "?");
+    }
+
+    #[test]
+    fn variants_of_characters() {
+        // The font has another glyph for "a" with a sign after it.
+        let mut variants = words(&[14, 0, 0, 0, 1]);
+        variants.extend([0, 0xfe, 0, 0, 0, 0, 0, 0, 0, 0, 21]);
+        variants.extend([0, 0, 0, 1, 0, 0, b'a', 0, 2]);
+        let letters = words(&[6, 0, 0, 97, 2, 1, 3]);
+        let cmap = table![0, 2, 0, 5, far(variants), 3, 10, far(letters)];
+        let font = Sample::new("axb").with(b"cmap", cmap);
+        assert_eq!(font.shape("aa\u{fe00}b"), "axb");
+        // Signs that mean nothing to the font are not seen.
+        assert_eq!(font.shape("b\u{fe00}a\u{fe01}"), "ba");
+    }
+
+    #[test]
+    fn marks_of_hebrew() {
+        // Fonts without rules have characters for letters with a dot.
+        let font = Sample::new("\u{5e9}\u{5c1}\u{5bc}\u{fb2a}\u{fb2c}");
+        assert_eq!(font.shape("\u{5e9}\u{5c1}"), "\u{fb2a}");
+        assert_eq!(font.shape("\u{5e9}\u{5bc}\u{5c1}"), "\u{fb2c}");
+    }
+}

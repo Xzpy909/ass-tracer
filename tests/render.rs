@@ -274,6 +274,25 @@ fn text_from_right_to_left() {
 }
 
 #[test]
+fn vertical_text() {
+    // The block is 8 wide and 7 high. In vertical text, letters of Japanese lie
+    // on their left side, so that they are upright when the line is turned.
+    let place = |text: &str| bounds(&render(PLAIN, &[text]), WHITE).unwrap();
+    assert_eq!(place("\u{3042}"), [11, 11, 19, 18]);
+    assert_eq!(place("{\\fn@Blocks}\u{3042}"), [13, 9, 20, 17]);
+    assert_eq!(place("{\\fn@Blocks}a"), [11, 11, 19, 18]);
+    // Turned around the start of the line, the block is upright again.
+    let turned = |text: &str| {
+        ink(&render(
+            PLAIN,
+            &[&format!(r"{{\pos(100,50)\frz-90}}{text}")],
+        ))
+    };
+    let [x0, y0, x1, y1] = turned("{\\fn@Blocks}\u{3042}");
+    assert_eq!((x1 - x0, y1 - y0), (8, 7));
+}
+
+#[test]
 fn kerning() {
     // One list with one pair, which brings the letters closer by 200.
     let table = words(&[0, 1, 0, 20, 1, 1, 6, 0, 0, 1, 1, -200]);

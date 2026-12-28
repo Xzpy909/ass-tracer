@@ -548,3 +548,197 @@ pub(super) fn other_features<'a>(table: &'a [u8], place: &[f64]) -> Option<Vec<(
     });
     Some(features.collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::font::sample::{far, table, words};
+
+    /// The number one in tables.
+    const ONE: i32 = 0x4000;
+
+    /// Axes for the weight from 200 to 900, which is usually 400, and for the
+    /// slope. The forms have a name, a weight, a slope and another name.
+    fn axes(forms: &[[i32; 4]]) -> Vec<u8> {
+        let mut table = words(&[1, 0, 16, 2, 2, 20, forms.len() as i32, 14]);
+        table.extend(b"wght");
+        table.extend(words(&[200, 0, 400, 0, 900, 0, 0, 0]));
+        table.extend(b"slnt");
+        table.extend(words(&[-10, 0, 0, 0, 0, 0, 0, 0]));
+        for [style, weight, slope, postscript] in forms {
+            table.extend(words(&[*style, 0, *weight, 0, *slope, 0, *postscript]));
+        }
+        table
+    }
+
+    #[test]
+    fn forms_with_names() {
+        let table = axes(&[
+            [258, 900, -10, 302],
+            [257, 900, 0, 301],
+            [256, 400, 0, 300],
+            [259, 2000, 0, 303],
+        ]);
+        let form = |place: [f64; 2], weight: u16, is_italic: bool, name: u16| Form {
+            place: place.to_vec(),
+            weight: Some(weight),
+            is_italic: Some(is_italic),
+            style: Some(name),
+            postscript: Some(name + 44),
+        };
+        // The usual one comes first, and those that lean come last. Weights
+        // that do not exist are the same as the heaviest one.
+        let expected = [
+            form([0.0, 0.0], 400, false, 256),
+            form([1.0, 0.0], 900, false, 257),
+            form([1.0, -1.0], 900, true, 258),
+        ];
+        assert_eq!(forms(&table, &[]), expected);
+        assert_eq!(forms(&[], &[]), [Form::default()]);
+    }
+
+    #[test]
+    fn forms_without_names() {
+        let weights = |avar: &[u8]| -> Vec<(u16, f64)> {
+            let forms = forms(&axes(&[]), avar);
+            let weight = |form: &Form| (form.weight.unwrap(), (form.place[0] * 100.0).round());
+            forms.iter().map(weight).collect()
+        };
+        let places = [0.0, -100.0, -50.0, 20.0, 40.0, 60.0, 80.0, 100.0];
+        let usual = [400, 200, 300, 500, 600, 700, 800, 900].into_iter();
+        assert_eq!(weights(&[]), usual.zip(places).collect::<Vec<_>>());
+        // The way to the heaviest one can have bends.
+        let bends = words(&[1, 0, 0, 2, 3, 0, 0, ONE / 5, ONE / 2, ONE, ONE, 0]);
+        let places: Vec<f64> = weights(&bends).iter().map(|(_, place)| *place).collect();
+        assert_eq!(places, [0.0, -100.0, -50.0, 50.0, 63.0, 75.0, 88.0, 100.0]);
+    }
+
+    #[test]
+    fn changes_count_less_far_from_their_peak() {
+        let share = |place: f64, region: [f64; 3]| share(&[place], [Some(region)].into_iter());
+        assert_eq!(share(1.0, [0.0, 1.0, 1.0]), 1.0);
+        assert_eq!(share(0.25, [0.0, 1.0, 1.0]), 0.25);
+        assert_eq!(share(0.75, [0.0, 0.5, 1.0]), 0.5);
+        assert_eq!(share(0.5, [-1.0, -1.0, 0.0]), 0.0);
+        assert_eq!(share(0.5, [0.5, 0.75, 1.0]), 0.0);
+        // A peak in the middle means that the axis does not matter.
+        assert_eq!(share(0.5, [-1.0, 0.0, 1.0]), 1.0);
+    }
+
+    /// Two lists of changes for heavy and light forms: first one with two
+    /// entries, and then one with large numbers.
+    fn lists() -> Vec<u8> {
+        let regions = words(&[1, 2, 0, ONE, ONE, -ONE, -ONE, 0]);
+        let mut small = words(&[2, 1, 2, 0, 1]);
+        small.extend([&words(&[300])[..], &[251], &words(&[-300]), &[7]].concat());
+        let large = words(&[1, 0x8001, 2, 0, 1, 1, 4464, -1]);
+        table![1, far(regions), 2, far(small), far(large)]
+    }
+
+    #[test]
+    fn lists_of_changes() {
+        let table = lists();
+        let at = |place: f64, list: u16, entry: u16| {
+            let shares = shares(&table, &[place]).unwrap();
+            Changes::new(&table, &shares).get(list, entry)
+        };
+        assert_eq!(at(1.0, 0, 0), Some(300.0));
+        assert_eq!(at(0.5, 0, 0), Some(150.0));
+        assert_eq!(at(-1.0, 0, 0), Some(-5.0));
+        assert_eq!(at(-1.0, 0, 1), Some(7.0));
+        assert_eq!(at(1.0, 1, 0), Some(70000.0));
+        assert_eq!(at(-1.0, 1, 0), Some(-1.0));
+        assert_eq!(at(1.0, 0, 2), None);
+        assert_eq!(at(1.0, 2, 0), None);
+        // An entry in a table of its own.
+        let shares = shares(&table, &[1.0]).unwrap();
+        let changes = Changes::new(&table, &shares);
+        assert_eq!(changes.of(&words(&[0, 1, 0x8000])), Some(-300.0));
+        assert_eq!(changes.of(&words(&[0, 1, 1])), None);
+    }
+
+    #[test]
+    fn changes_of_widths_and_measures() {
+        let table = lists();
+        let shares = shares(&table, &[1.0]).unwrap();
+        let changes = Changes::new(&table, &shares);
+        let direct = table![1, 0, far(lists()), 0, 0];
+        assert_eq!(width_change(&direct, 1, changes), Some(-300.0));
+        assert_eq!(width_change(&direct, 2, changes), None);
+        // Glyphs share entries. The last one is for all others.
+        let map = vec![0, 0, 0, 3, 1, 0, 2];
+        let mapped = table![1, 0, far(lists()), far(map)];
+        let width = |glyph: u16| width_change(&mapped, glyph, changes).unwrap();
+        assert_eq!([0, 1, 2, 9].map(width), [-300.0, 300.0, 70000.0, 70000.0]);
+
+        let measures = table![1, 0, 0, 8, 2, lists(), b"hasc", 0, 1, b"undo", 0, 0];
+        let change = |tag: &[u8; 4], place: f64| measure_change(&measures, *tag, &[place]);
+        assert_eq!(change(b"undo", 1.0), Some(300.0));
+        assert_eq!(change(b"hasc", 0.5), Some(-150.0));
+        assert_eq!(change(b"hdsc", 1.0), None);
+    }
+
+    /// Changes for one glyph, which are for the heaviest form.
+    fn points(count: i32, size: usize, flags: i32, data: &[u8]) -> Vec<u8> {
+        let shared = data.len() - size;
+        let mut glyph = words(&[count, 10, size as i32, 0x8000 | flags, ONE]);
+        glyph.extend(data);
+        glyph.resize(glyph.len().next_multiple_of(2), 0);
+        assert!(shared == 0 || count & 0x8000 != 0);
+        let end = glyph.len() as i32 / 2;
+        table![1, 0, 1, 0, far(vec![]), 1, 0, far(glyph), 0, end]
+    }
+
+    #[test]
+    fn points_move() {
+        let square = [
+            [0.0, 0.0],
+            [50.0, 0.0],
+            [100.0, 0.0],
+            [100.0, 100.0],
+            [0.0, 100.0],
+        ];
+        let mut square: Vec<Point> = square.iter().map(|[x, y]| Point { x: *x, y: *y }).collect();
+        square.extend([Point::default(); EXTRA_POINTS]);
+        let moves = |gvar: &[u8], place: f64| -> Vec<(f64, f64)> {
+            let moves = point_changes(gvar, 0, &[place], &square, &[4]).unwrap();
+            moves.iter().map(|p| (p.x, p.y)).collect()
+        };
+        // All of them: the numbers have one or two bytes, or are all zero.
+        let mut data = vec![4, 1, 2, 3, 4, 5, 0x43];
+        data.extend(words(&[0, 300, 0, 0]));
+        data.push(0x88);
+        let all = points(1, data.len(), 0, &data);
+        let expected = [1.0, 2.0, 3.0, 4.0, 5.0, 0.0, 300.0, 0.0, 0.0].map(|x| (x, 0.0));
+        assert_eq!(moves(&all, 1.0), expected);
+        assert_eq!(moves(&all, 0.5), expected.map(|(x, y)| (x / 2.0, y)));
+        assert_eq!(moves(&all, -1.0), [(0.0, 0.0); 9]);
+        assert!(point_changes(&all, 1, &[1.0], &square, &[4]).is_none());
+
+        // Only the first and the fourth one. The others go along.
+        let numbers: [u8; 4] = [2, 1, 0, 3];
+        let changes: [u8; 6] = [1, 0, 10, 1, 0, 20];
+        let data = [&numbers[..], &changes].concat();
+        let own = points(1, data.len(), 0x2000, &data);
+        let shared = points(0x8001_u16.into(), changes.len(), 0, &data);
+        let mut expected = [(0.0, 0.0); 9];
+        expected[1..5].copy_from_slice(&[(5.0, 0.0), (10.0, 0.0), (10.0, 20.0), (0.0, 20.0)]);
+        assert_eq!(moves(&own, 1.0), expected);
+        assert_eq!(moves(&shared, 1.0), expected);
+    }
+
+    #[test]
+    fn some_features_are_for_heavy_forms() {
+        let condition = words(&[1, 0, ONE / 2, ONE]);
+        let conditions = table![1, far(condition)];
+        let others = table![1, 0, 1, 3, far(words(&[0, 1, 7]))];
+        let variants = table![1, 0, 0, 1, far(conditions), far(others)];
+        let table = table![1, 1, 0, 0, 0, far(variants)];
+        let features = |place: f64| other_features(&table, &[place]);
+        assert_eq!(features(0.4), None);
+        let found = features(0.75).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, 3);
+        assert!(found[0].1.starts_with(&words(&[0, 1, 7])));
+    }
+}

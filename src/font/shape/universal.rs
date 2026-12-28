@@ -444,3 +444,84 @@ pub(super) fn replace(font: &Font, rules: &mut Layout, buffer: &mut Buffer, opti
     let last = options.last_features(Engine::Universal);
     rules.stage(buffer, &[&presentation[..], &last].concat());
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::font::sample::{Sample, coverage, ligature, rules, table};
+
+    #[test]
+    fn letters_and_vowels_change_places() {
+        // Javanese: the letters ka and ra, the sign that puts a letter below
+        // another one, and two vowels, the second of which is on the left.
+        let font = Sample::new("\u{a98f}\u{a9ab}\u{a9c0}\u{a9b6}\u{a9ba}\u{25cc}r");
+        let below = ligature(&font.ids("\u{a9c0}\u{a9ab}"), font.id('r'));
+        let table = rules(b"java", &[(b"blwf", &[0])], vec![below]);
+        let font = font.with(b"GSUB", table);
+        assert_eq!(font.shape("\u{a98f}\u{a9ba}"), "\u{a9ba}\u{a98f}");
+        assert_eq!(font.shape("\u{a98f}\u{a9b6}"), "\u{a98f}\u{a9b6}");
+        // It goes past the letter below, but not past a sign that is left.
+        let shaped = font.shape("\u{a98f}\u{a9c0}\u{a9ab}\u{a9ba}");
+        assert_eq!(shaped, "\u{a9ba}\u{a98f}r");
+        let shaped = font.shape("\u{a98f}\u{a9c0}\u{a98f}\u{a9ba}");
+        assert_eq!(shaped, "\u{a98f}\u{a9c0}\u{a9ba}\u{a98f}");
+        assert_eq!(font.shape("\u{a9b6}"), "\u{25cc}\u{a9b6}");
+    }
+
+    #[test]
+    fn letters_at_the_start_turn_into_marks() {
+        // Balinese: ra without a vowel becomes a mark on the next letter,
+        // which comes after the letters below that one.
+        let font = Sample::new("\u{1b13}\u{1b2d}\u{1b44}\u{1b36}\u{25cc}rk");
+        let mark = ligature(&font.ids("\u{1b2d}\u{1b44}"), font.id('r'));
+        let below = ligature(&font.ids("\u{1b44}\u{1b13}"), font.id('k'));
+        let features: [(&[u8; 4], &[i32]); 2] = [(b"rphf", &[0]), (b"blwf", &[1])];
+        let font = font.with(b"GSUB", rules(b"bali", &features, vec![mark, below]));
+        let shaped = font.shape("\u{1b2d}\u{1b44}\u{1b13}\u{1b36}");
+        assert_eq!(shaped, "\u{1b13}r\u{1b36}");
+        let shaped = font.shape("\u{1b2d}\u{1b44}\u{1b13}\u{1b44}\u{1b13}\u{1b36}");
+        assert_eq!(shaped, "\u{1b13}kr\u{1b36}");
+        // Alone it is a letter.
+        assert_eq!(font.shape("\u{1b2d}\u{1b36}"), "\u{1b2d}\u{1b36}");
+    }
+
+    #[test]
+    fn letters_connect() {
+        // N'Ko: the letter "i" and its shapes, which have the names of the
+        // features here, and are read from right to left.
+        let font = Sample::new("\u{7cc}sbme");
+        let shape = |new: char| (1, 0, table![2, coverage(&[1]), 1, font.id(new)]);
+        let features: [(&[u8; 4], &[i32]); 4] = [
+            (b"isol", &[0]),
+            (b"init", &[1]),
+            (b"medi", &[2]),
+            (b"fina", &[3]),
+        ];
+        let lookups = ['s', 'b', 'm', 'e'].map(shape).to_vec();
+        let font = font
+            .clone()
+            .with(b"GSUB", rules(b"nko ", &features, lookups));
+        assert_eq!(font.shape("\u{7cc}"), "s");
+        assert_eq!(font.shape("\u{7cc}\u{7cc}\u{7cc}\u{7cc}"), "bmme");
+        assert_eq!(font.shape("\u{7cc}\u{200c}\u{7cc}"), "ss");
+    }
+
+    #[test]
+    fn syllables_have_shapes_too() {
+        let roles = [BASE, VOWEL_RIGHT, BASE, BASE, 0, BASE];
+        let glyph = |(i, role)| Glyph {
+            role,
+            ..Glyph::new('a', i)
+        };
+        let mut glyphs: Vec<Glyph> = roles.into_iter().enumerate().map(glyph).collect();
+        divide(&mut glyphs, &PATTERNS, |_, _| true);
+        connect(&mut glyphs);
+        let shapes = [b"isol", b"init", b"medi", b"fina"];
+        let shape = |glyph: &Glyph| {
+            let shape = shapes.iter().find(|tag| glyph.features & bit(tag) != 0);
+            shape.map_or("", |tag| std::str::from_utf8(*tag).unwrap())
+        };
+        let found: Vec<&str> = glyphs.iter().map(shape).collect();
+        assert_eq!(found, ["init", "init", "medi", "fina", "", "isol"]);
+    }
+}

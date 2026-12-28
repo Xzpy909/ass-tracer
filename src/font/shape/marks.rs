@@ -157,3 +157,52 @@ fn place(order: u8) -> u8 {
         class => class,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::font::sample::Sample;
+
+    /// Where marks go. Letters are from 100 to 900 and up to 700, and the
+    /// space for them is 1000 wide.
+    fn place(text: &str) -> Vec<[f64; 3]> {
+        let font = Sample::new("ag\u{301}\u{302}\u{323}\u{327}\u{5d0}\u{5b8}\u{5c1}")
+            .with_box('g', [100, -200, 900, 700], 1000)
+            .with_box('\u{301}', [0, 600, 200, 800], 500)
+            .with_box('\u{302}', [0, 600, 200, 800], 500)
+            .with_box('\u{323}', [0, -200, 200, -100], 500)
+            .with_box('\u{327}', [0, -200, 200, 0], 500)
+            .with_box('\u{5b8}', [0, -200, 200, -100], 500)
+            .with_box('\u{5c1}', [0, 700, 100, 800], 500);
+        let placed = font.place(text).into_iter();
+        placed
+            .map(|placed| [placed.advance, placed.x, placed.y])
+            .collect()
+    }
+
+    #[test]
+    fn marks_do_not_touch_letters() {
+        // The gap is 62.5. Above, the first mark is on the letter, and the
+        // second one on the first.
+        let above = place("a\u{301}\u{302}");
+        assert_eq!(above[0], [1000.0, 0.0, 0.0]);
+        assert_eq!(above[1], [0.0, -600.0, 162.5]);
+        assert_eq!(above[2], [0.0, -600.0, 425.0]);
+        // Below, there is enough space already, or not. A cedilla touches the
+        // letter.
+        assert_eq!(place("a\u{323}")[1], [0.0, -600.0, 0.0]);
+        assert_eq!(place("g\u{323}")[1], [0.0, -600.0, -162.5]);
+        assert_eq!(place("g\u{327}")[1], [0.0, -600.0, -200.0]);
+        // Without a letter, nothing happens but that there is no space.
+        assert_eq!(place("\u{301}"), [[0.0, -500.0, 0.0]]);
+    }
+
+    #[test]
+    fn marks_of_other_scripts() {
+        // From right to left, the way to the letter is another one. The dot of
+        // shin is on its right, and comes before a vowel, which is below.
+        let hebrew = place("\u{5d0}\u{5b8}\u{5c1}");
+        assert_eq!(hebrew[0], [1000.0, 0.0, 0.0]);
+        assert_eq!(hebrew[1], [0.0, 900.0, 62.5]);
+        assert_eq!(hebrew[2], [0.0, 400.0, 0.0]);
+    }
+}

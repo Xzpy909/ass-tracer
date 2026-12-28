@@ -35,8 +35,9 @@ pub fn font_with(family: &str, extra: Option<(&'static [u8; 4], Vec<u8>)>) -> Ve
     // Glyph 0 is empty.
     let loca = words(&[0, 0, (glyf.len() / 2) as i16]);
 
-    let mut cmap = words(&[0, 1, 1, 0, 0, 12, 0, 262, 0]);
-    cmap.extend((0..=255u8).map(|c| u8::from(c.is_ascii_graphic())));
+    // All letters of ASCII have the same glyph, and so has one of Japanese.
+    let mut cmap = words(&[0, 1, 3, 10, 0, 12, 13, 0, 0, 40, 0, 0, 0, 2]);
+    cmap.extend(words(&[0, 0x21, 0, 0x7e, 0, 1, 0, 0x3042, 0, 0x3042, 0, 1]));
 
     let name: Vec<u8> = family.encode_utf16().flat_map(u16::to_be_bytes).collect();
     let mut names = words(&[0, 1, 18, 3, 1, 0x409, 1, name.len() as i16, 0]);

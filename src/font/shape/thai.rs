@@ -163,3 +163,42 @@ fn shapes(c: char, change: Change) -> Option<[char; 2]> {
         (Change::Cut, _) => return None,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::font::sample::Sample;
+
+    #[test]
+    fn the_vowel_am_has_two_parts() {
+        let font = Sample::new("\u{e01}\u{e32}\u{e49}\u{e4d}\u{eb2}\u{e81}\u{ecd}\u{ec9}");
+        assert_eq!(font.shape("\u{e01}\u{e33}"), "\u{e01}\u{e4d}\u{e32}");
+        // The ring is below the tone.
+        let shaped = font.shape("\u{e01}\u{e49}\u{e33}");
+        assert_eq!(shaped, "\u{e01}\u{e4d}\u{e49}\u{e32}");
+        let shaped = font.shape("\u{e81}\u{ec9}\u{eb3}");
+        assert_eq!(shaped, "\u{e81}\u{ecd}\u{ec9}\u{eb2}");
+        let clusters: Vec<usize> = font.place("\u{e01}\u{e49}\u{e33}\u{e01}")[..]
+            .iter()
+            .map(|placed| placed.cluster)
+            .collect();
+        assert_eq!(clusters, [0, 0, 0, 0, 3]);
+    }
+
+    #[test]
+    fn old_fonts_have_marks_for_all_places() {
+        let shapes = "\u{f70b}\u{f706}\u{f701}\u{f714}\u{f718}\u{f70f}";
+        let letters = "\u{e01}\u{e1b}\u{e0d}\u{e0e}\u{e34}\u{e38}\u{e49}";
+        let font = Sample::new(&[letters, shapes].concat());
+        // A tone is lower without a vowel, and further to the left on a tall
+        // letter.
+        assert_eq!(font.shape("\u{e01}\u{e49}"), "\u{e01}\u{f70b}");
+        assert_eq!(font.shape("\u{e01}\u{e34}\u{e49}"), "\u{e01}\u{e34}\u{e49}");
+        assert_eq!(font.shape("\u{e1b}\u{e49}"), "\u{e1b}\u{f706}");
+        let shaped = font.shape("\u{e1b}\u{e34}\u{e49}");
+        assert_eq!(shaped, "\u{e1b}\u{f701}\u{f714}");
+        // What is below the letter goes away, or the vowel is lower.
+        assert_eq!(font.shape("\u{e0d}\u{e38}"), "\u{f70f}\u{e38}");
+        assert_eq!(font.shape("\u{e0e}\u{e38}"), "\u{e0e}\u{f718}");
+        assert_eq!(font.shape("\u{e01}\u{e38}"), "\u{e01}\u{e38}");
+    }
+}

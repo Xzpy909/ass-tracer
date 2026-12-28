@@ -224,3 +224,85 @@ impl Glyph {
         self.is_ligated && !self.is_multiplied
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LETTER: Roles = 1;
+    const SIGN: Roles = 2;
+
+    /// Glyphs whose letters stand for their roles.
+    fn glyphs(text: &str) -> Vec<Glyph> {
+        let glyph = |(i, c)| Glyph {
+            role: match c {
+                'a' => LETTER,
+                'b' => SIGN,
+                _ => 0,
+            },
+            ..Glyph::new(c, i)
+        };
+        text.chars().enumerate().map(glyph).collect()
+    }
+
+    /// Letters with any number of signs, or only signs.
+    const PATTERNS: [Pattern; 2] = [
+        (State::Whole, |r, from| r.any(r.one(from, LETTER), SIGN)),
+        (State::Broken, |r, from| r.any(from, SIGN)),
+    ];
+
+    #[test]
+    fn patterns() {
+        let roles = [LETTER, SIGN, SIGN, LETTER];
+        let reader = Reader { roles: &roles };
+        assert_eq!(reader.one(1, LETTER), 0b10);
+        assert_eq!(reader.one(0b1111, SIGN), 0b1100);
+        assert_eq!(reader.maybe(1, SIGN), 1);
+        assert_eq!(reader.any(0b10, SIGN), 0b1110);
+        let pairs = repeat(1, |from| reader.one(reader.one(from, LETTER), SIGN));
+        assert_eq!(pairs, 0b101);
+    }
+
+    #[test]
+    fn text_is_divided() {
+        let mut text = glyphs("abbacbba");
+        divide(&mut text, &PATTERNS, |_, _| true);
+        let states = [
+            (0..3, State::Whole),
+            (3..4, State::Whole),
+            (4..5, State::Other),
+            (5..7, State::Broken),
+            (7..8, State::Whole),
+        ];
+        let state = |range: Range<usize>| (range.clone(), text[range.start].syllable.state);
+        let found: Vec<_> = ranges(&text).into_iter().map(state).collect();
+        assert_eq!(found, states);
+        // What is not seen belongs to what is in front of it.
+        let mut text = glyphs("acba");
+        divide(&mut text, &PATTERNS, |glyphs, i| glyphs[i].c != 'c');
+        assert_eq!(ranges(&text), [0..3, 3..4]);
+        // Very long syllables are split.
+        let mut text = glyphs(&format!("a{}", "b".repeat(200)));
+        divide(&mut text, &PATTERNS, |_, _| true);
+        assert_eq!(ranges(&text), [0..127, 127..201]);
+    }
+
+    #[test]
+    fn vowels_on_the_left_are_drawn_backwards() {
+        let mut text = glyphs("cdefg");
+        let places = [
+            Place::Start,
+            Place::LeftVowel,
+            Place::LeftVowel,
+            Place::LeftVowel,
+        ];
+        for (glyph, place) in text.iter_mut().zip(places) {
+            glyph.place = place;
+        }
+        // The second vowel has a sign.
+        (text[1].role, text[2].role) = (LETTER, LETTER);
+        reverse_left_vowels(&mut text, LETTER);
+        let chars: String = text.iter().map(|glyph| glyph.c).collect();
+        assert_eq!(chars, "cefdg");
+    }
+}

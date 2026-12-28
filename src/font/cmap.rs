@@ -323,3 +323,101 @@ const TRADITIONAL_ARABIC: &[(u32, &[u8])] = &[
         ],
     ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::font::sample::{far, table, words};
+
+    /// Glyphs from a list that is for characters.
+    fn glyphs(list: Vec<u8>, text: &str) -> Vec<Option<u16>> {
+        let table = table![0, 1, 3, 10, far(list)];
+        let cmap = Cmap::find(&table, 0).unwrap();
+        text.chars().map(|c| cmap.glyph(&table, c)).collect()
+    }
+
+    #[test]
+    fn all_formats() {
+        let mut bytes = words(&[0, 262, 0]);
+        bytes.extend((0..=255).map(|c| {
+            if c == b'b' {
+                6
+            } else {
+                5 * u8::from(c == b'a')
+            }
+        }));
+        // The one in parts has a difference to the characters, or a list.
+        let difference = [4, 0, 0, 4, 0, 0, 0, 98, -1, 0, 97, -1, -92, 1, 0, 0];
+        let list = [4, 0, 0, 4, 0, 0, 0, 98, -1, 0, 97, -1, 0, 1, 4, 0, 5, 6];
+        let lists = [
+            bytes,
+            words(&difference),
+            words(&list),
+            words(&[6, 0, 0, 97, 2, 5, 6]),
+            words(&[10, 0, 0, 0, 0, 0, 0, 97, 0, 2, 5, 6]),
+            words(&[12, 0, 0, 0, 0, 0, 0, 1, 0, 97, 0, 98, 0, 5]),
+        ];
+        for list in lists {
+            let format = list[1];
+            let found = glyphs(list, "`abc\u{10061}");
+            assert_eq!(found, [None, Some(5), Some(6), None, None], "{format}");
+        }
+        // Many characters with one glyph.
+        let same = words(&[13, 0, 0, 0, 0, 0, 0, 1, 0, 97, 1, 98, 0, 5]);
+        let found = glyphs(same, "`ab\u{10061}\u{10063}");
+        assert_eq!(found, [None, Some(5), Some(5), Some(5), None]);
+    }
+
+    /// A list with one character.
+    fn single(c: i32, glyph: i32) -> crate::font::sample::Field {
+        far(words(&[6, 0, 0, c, 1, glyph]))
+    }
+
+    #[test]
+    fn the_best_list_counts() {
+        let glyph = |table: &[u8]| Cmap::find(table, 0)?.glyph(table, 'a');
+        let [mac, unicode, windows, large] = [(1, 0), (0, 3), (3, 1), (3, 10)];
+        let both = |a: (i32, i32), b: (i32, i32)| {
+            let table = table![0, 2, a.0, a.1, single(97, 1), b.0, b.1, single(97, 2)];
+            glyph(&table)
+        };
+        assert_eq!(both(mac, unicode), Some(2));
+        assert_eq!(both(windows, unicode), Some(1));
+        assert_eq!(both(windows, large), Some(2));
+        assert_eq!(glyph(&table![0, 1, 7, 7, single(97, 1)]), None);
+    }
+
+    #[test]
+    fn symbols_and_old_arabic_fonts() {
+        let find = |c: i32, charset: u8, wanted: char| {
+            let table = table![0, 1, 3, 0, single(c, 1)];
+            Cmap::find(&table, charset)?.glyph(&table, wanted)
+        };
+        assert_eq!(find(0xf061, 0, 'a'), Some(1));
+        assert_eq!(find(0x61, 0, 'a'), None);
+        // The letter beh in the two orders.
+        assert_eq!(find(0xf14a, 178, '\u{628}'), Some(1));
+        assert_eq!(find(0xf24a, 179, '\u{628}'), None);
+        let place = TRADITIONAL_ARABIC.iter().find(|(first, _)| *first == 0x621);
+        let place = 0xf200 + i32::from(place.unwrap().1[7]);
+        assert_eq!(find(place, 179, '\u{628}'), Some(1));
+        assert_eq!(find(0xf14a, 0, '\u{628}'), None);
+    }
+
+    #[test]
+    fn variants() {
+        // One "a" looks like this anyway, and "b" has another glyph.
+        let mut variants = words(&[14, 0, 0, 0, 1]);
+        variants.extend([0, 0xfe, 0, 0, 0, 0, 21, 0, 0, 0, 29]);
+        variants.extend([0, 0, 0, 1, 0, 0, b'a', 0]);
+        variants.extend([0, 0, 0, 1, 0, 0, b'b', 0, 9]);
+        let letters = far(words(&[6, 0, 0, 97, 2, 5, 6]));
+        let table = table![0, 2, 0, 5, far(variants), 3, 10, letters];
+        let cmap = Cmap::find(&table, 0).unwrap();
+        assert_eq!(cmap.variant(&table, 'a', '\u{fe00}'), Some(5));
+        assert_eq!(cmap.variant(&table, 'b', '\u{fe00}'), Some(9));
+        assert_eq!(cmap.variant(&table, 'c', '\u{fe00}'), None);
+        assert_eq!(cmap.variant(&table, 'a', '\u{fe01}'), None);
+        assert_eq!(cmap.glyph(&table, 'b'), Some(6));
+    }
+}

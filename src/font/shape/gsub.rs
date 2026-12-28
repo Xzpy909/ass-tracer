@@ -142,3 +142,144 @@ pub(super) fn join(buffer: &mut Buffer, i: usize, places: &[usize], new: u16) {
         buffer.glyphs.remove(*place);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::font::sample::{Sample, coverage, far, ligature, rules, table, words};
+
+    type Rule = (i32, i32, Vec<u8>);
+
+    /// What becomes of a text with a rule. It can use the others by number.
+    /// The letters from "a" on are the glyphs from one on.
+    fn apply(rule: Rule, others: Vec<Rule>, text: &str) -> String {
+        let rules = rules(b"latn", &[(b"ccmp", &[0])], [vec![rule], others].concat());
+        let font = Sample::new("abcdefghijklmnopqrstuvwxyz\u{301}");
+        font.with(b"GSUB", rules).shape(text)
+    }
+
+    #[test]
+    fn one_for_one() {
+        let next = table![1, coverage(&[1, 3]), 1];
+        assert_eq!(apply((1, 0, next), vec![], "abc"), "bbd");
+        let list = table![2, coverage(&[1, 3]), 2, 24, 25];
+        assert_eq!(apply((1, 0, list.clone()), vec![], "abc"), "xby");
+        // The table can be far away.
+        let elsewhere = table![1, 1, far(list)];
+        assert_eq!(apply((7, 0, elsewhere), vec![], "abc"), "xby");
+    }
+
+    #[test]
+    fn several_for_one() {
+        let several = table![1, coverage(&[1]), 1, table![3, 24, 25, 26]];
+        assert_eq!(apply((2, 0, several), vec![], "bab"), "bxyzb");
+        let none = table![1, coverage(&[1]), 1, table![0]];
+        assert_eq!(apply((2, 0, none), vec![], "bab"), "bb");
+    }
+
+    #[test]
+    fn choices() {
+        let choice = table![1, coverage(&[1]), 1, table![2, 24, 25]];
+        assert_eq!(apply((3, 0, choice.clone()), vec![], "aaaa"), "xxxx");
+        // This feature wants a different one each time.
+        let rules = rules(b"latn", &[(b"rand", &[0])], vec![(3, 0, choice)]);
+        let shaped = Sample::new("abcdefghijklmnopqrstuvwxyz").with(b"GSUB", rules);
+        let shaped = shaped.shape("aaaaaaaa");
+        assert!(shaped.contains('x') && shaped.contains('y'), "{shaped}");
+    }
+
+    #[test]
+    fn one_for_several() {
+        let (kind, _, rule) = ligature(&[1, 2], 26);
+        assert_eq!(apply((kind, 0, rule.clone()), vec![], "ababa"), "zza");
+        // Whether marks are in the way depends on the flags.
+        assert_eq!(
+            apply((kind, 0, rule.clone()), vec![], "a\u{301}b"),
+            "a\u{301}b"
+        );
+        assert_eq!(apply((kind, 8, rule), vec![], "a\u{301}b"), "z\u{301}");
+        // The first rule that fits is used.
+        let set = table![2, table![26, 3, 2, 3], table![25, 2, 2]];
+        let rules = table![1, coverage(&[1]), 1, set];
+        assert_eq!(apply((4, 0, rules), vec![], "ababc"), "yz");
+    }
+
+    #[test]
+    fn rules_for_sequences() {
+        // "b" becomes "x" if it is between "a" and "c".
+        let single = (1, 0, table![2, coverage(&[2]), 1, 24]);
+        let classes = || words(&[1, 1, 3, 1, 2, 3]);
+        let ranges = || words(&[2, 3, 1, 1, 1, 2, 2, 2, 3, 3, 3]);
+        let action = &[1, 1][..];
+        // Each rule can be about glyphs, classes, or lists of glyphs.
+        let sequence = || words(&[3, 1, 2, 3, 1, 1]);
+        let whole = [
+            table![1, coverage(&[1]), 1, table![1, sequence()]],
+            table![2, coverage(&[1]), classes(), 2, 0, table![1, sequence()]],
+            table![
+                3,
+                3,
+                1,
+                coverage(&[1]),
+                coverage(&[2]),
+                coverage(&[3]),
+                action
+            ],
+        ];
+        let chain = || words(&[1, 1, 1, 1, 3, 1, 0, 1]);
+        let parts = [
+            table![1, coverage(&[2]), 1, table![1, chain()]],
+            table![
+                2,
+                coverage(&[2]),
+                classes(),
+                ranges(),
+                classes(),
+                3,
+                0,
+                0,
+                table![1, chain()]
+            ],
+            table![
+                3,
+                1,
+                coverage(&[1]),
+                1,
+                coverage(&[2]),
+                1,
+                coverage(&[3]),
+                1,
+                0,
+                1
+            ],
+        ];
+        let whole = whole.map(|rule| (5, 0, rule));
+        for rule in whole.into_iter().chain(parts.map(|rule| (6, 0, rule))) {
+            let result = apply(rule, vec![single.clone()], "abcabacbc");
+            assert_eq!(result, "axcabacbc");
+        }
+    }
+
+    #[test]
+    fn sequences_can_change_their_length() {
+        // The first letter becomes two, and then the last one another one.
+        let two = (2, 0, table![1, coverage(&[1]), 1, table![2, 24, 25]]);
+        let last = (1, 0, table![2, coverage(&[2]), 1, 26]);
+        let actions = &[0, 1, 2, 2][..];
+        let rule = table![3, 2, 2, coverage(&[1]), coverage(&[2]), actions];
+        assert_eq!(apply((5, 0, rule), vec![two, last], "abab"), "xyzxyz");
+        // Three letters become one.
+        let one = ligature(&[1, 2, 3], 24);
+        let last = (1, 0, table![2, coverage(&[4]), 1, 26]);
+        let lists = [1, 2, 3, 4].map(|id| coverage(&[id]));
+        let [a, b, c, d] = lists;
+        let rule = table![3, 4, 2, a, b, c, d, 0, 1, 1, 2];
+        assert_eq!(apply((5, 0, rule), vec![one, last], "abcdd"), "xzd");
+    }
+
+    #[test]
+    fn from_the_end_to_the_start() {
+        // What is in front of a "b" becomes one as well.
+        let rule = table![1, coverage(&[1]), 0, 1, coverage(&[2]), 1, 2];
+        assert_eq!(apply((8, 0, rule), vec![], "aabaacaa"), "bbbaacaa");
+    }
+}

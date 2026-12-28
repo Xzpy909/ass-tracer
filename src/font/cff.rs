@@ -587,3 +587,300 @@ impl<'a> Machine<'a> {
         Some(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::font::sample::{far, table, words};
+    use crate::font::variations;
+    use crate::path::Segment;
+
+    const OPERATORS: [(&str, &[u8]); 31] = [
+        ("hstem", &[1]),
+        ("vmoveto", &[4]),
+        ("rlineto", &[5]),
+        ("hlineto", &[6]),
+        ("vlineto", &[7]),
+        ("rrcurveto", &[8]),
+        ("callsubr", &[10]),
+        ("return", &[11]),
+        ("endchar", &[14]),
+        ("vsindex", &[15]),
+        ("blend", &[16]),
+        ("hintmask", &[19]),
+        ("rmoveto", &[21]),
+        ("hmoveto", &[22]),
+        ("rcurveline", &[24]),
+        ("rlinecurve", &[25]),
+        ("vvcurveto", &[26]),
+        ("hhcurveto", &[27]),
+        ("callgsubr", &[29]),
+        ("vhcurveto", &[30]),
+        ("hvcurveto", &[31]),
+        ("hflex", &[12, 34]),
+        ("flex", &[12, 35]),
+        ("hflex1", &[12, 36]),
+        ("flex1", &[12, 37]),
+        // Entries of dictionaries.
+        ("CharStrings", &[17]),
+        ("Private", &[18]),
+        ("Subrs", &[19]),
+        ("vstore", &[24]),
+        ("FDArray", &[12, 36]),
+        ("FDSelect", &[12, 37]),
+    ];
+
+    /// Translates a program or a dictionary. Numbers always have three bytes,
+    /// and those with a hash sign are single bytes.
+    fn code(text: &str) -> Vec<u8> {
+        let word = |word: &str| -> Vec<u8> {
+            if let Some((_, code)) = OPERATORS.iter().find(|(name, _)| *name == word) {
+                code.to_vec()
+            } else if let Some(byte) = word.strip_prefix('#') {
+                vec![u8::from_str_radix(byte, 16).unwrap()]
+            } else {
+                [&[28], &words(&[word.parse().unwrap()])[..]].concat()
+            }
+        };
+        text.split_whitespace().flat_map(word).collect()
+    }
+
+    /// A list of objects. The second version of the format has a longer count.
+    fn index(objects: &[Vec<u8>], is_second: bool) -> Vec<u8> {
+        let count = [0, objects.len() as i32];
+        let mut index = words(if is_second { &count } else { &count[1..] });
+        if objects.is_empty() {
+            return index;
+        }
+        index.push(2);
+        let mut at = 1;
+        index.extend(words(&[at]));
+        for object in objects {
+            at += object.len() as i32;
+            index.extend(words(&[at]));
+        }
+        index.extend(objects.concat());
+        index
+    }
+
+    fn programs(list: &[&str]) -> Vec<Vec<u8>> {
+        list.iter().map(|text| code(text)).collect()
+    }
+
+    /// A font with some glyphs and subroutines.
+    fn font(glyphs: &[&str], local: &[&str], global: &[&str]) -> Vec<u8> {
+        let glyphs = index(&programs(glyphs), false);
+        let head = |glyphs: usize, private: usize| {
+            let top = code(&format!("{glyphs} CharStrings 4 {private} Private"));
+            let name = b"Moonforge".to_vec();
+            let lists = [vec![name], vec![top], vec![], programs(global)];
+            let lists = lists.map(|list| index(&list, false)).concat();
+            [vec![1, 0, 4, 2], lists].concat()
+        };
+        let start = head(0, 0).len();
+        let private = code("4 Subrs");
+        let local = index(&programs(local), false);
+        [head(start, start + glyphs.len()), glyphs, private, local].concat()
+    }
+
+    fn draw(program: &str) -> Vec<Segment> {
+        let font = font(&[program], &[], &[]);
+        let cff = Cff::parse(&font).unwrap();
+        cff.outline(&font, 0, None).unwrap().segments
+    }
+
+    #[test]
+    fn lines() {
+        let p = |x: f64, y: f64| Point { x, y };
+        let expected = [
+            Segment::Move(p(10.0, 20.0)),
+            Segment::Line(p(40.0, 20.0)),
+            Segment::Line(p(40.0, 60.0)),
+            Segment::Line(p(10.0, 60.0)),
+        ];
+        assert_eq!(
+            draw("10 20 rmoveto 30 0 0 40 -30 0 rlineto endchar"),
+            expected
+        );
+        assert_eq!(draw("10 20 rmoveto 30 40 -30 hlineto"), expected);
+        assert_eq!(draw("10 20 rmoveto 30 hlineto 40 -30 vlineto"), expected);
+        assert_eq!(draw("10 0 rmoveto 20 vmoveto")[1], expected[0]);
+        assert_eq!(draw("0 20 rmoveto 10 hmoveto")[1], expected[0]);
+    }
+
+    #[test]
+    fn curves() {
+        // The same curves with all instructions that can draw them.
+        let same = [
+            ("10 0 20 30 0 40 rrcurveto", "10 20 30 40 hvcurveto"),
+            ("10 0 20 30 5 40 rrcurveto", "10 20 30 40 5 hvcurveto"),
+            ("0 10 20 30 40 0 rrcurveto", "10 20 30 40 vhcurveto"),
+            ("0 10 20 30 40 5 rrcurveto", "10 20 30 40 5 vhcurveto"),
+            (
+                "1 0 2 3 0 4 rrcurveto 0 5 6 7 8 9 rrcurveto",
+                "1 2 3 4 5 6 7 8 9 hvcurveto",
+            ),
+            ("0 10 20 30 0 40 rrcurveto", "10 20 30 40 vvcurveto"),
+            ("5 10 20 30 0 40 rrcurveto", "5 10 20 30 40 vvcurveto"),
+            ("10 0 20 30 40 0 rrcurveto", "10 20 30 40 hhcurveto"),
+            ("10 5 20 30 40 0 rrcurveto", "5 10 20 30 40 hhcurveto"),
+            (
+                "1 2 3 4 5 6 rrcurveto 7 8 rlineto",
+                "1 2 3 4 5 6 7 8 rcurveline",
+            ),
+            (
+                "7 8 rlineto 1 2 3 4 5 6 rrcurveto",
+                "7 8 1 2 3 4 5 6 rlinecurve",
+            ),
+            // Two curves that are almost a line.
+            (
+                "1 2 3 4 5 6 rrcurveto 7 8 9 10 11 12 rrcurveto",
+                "1 2 3 4 5 6 7 8 9 10 11 12 50 flex",
+            ),
+            (
+                "1 0 2 3 4 0 rrcurveto 5 0 6 -3 7 0 rrcurveto",
+                "1 2 3 4 5 6 7 hflex",
+            ),
+            (
+                "1 2 3 4 5 0 rrcurveto 6 0 7 8 9 -14 rrcurveto",
+                "1 2 3 4 5 6 7 8 9 hflex1",
+            ),
+            (
+                "1 2 3 4 5 6 rrcurveto 7 8 9 10 -25 11 rrcurveto",
+                "1 2 3 4 5 6 7 8 9 10 11 flex1",
+            ),
+        ];
+        for (long, short) in same {
+            let [long, drawn] = [long, short].map(|text| draw(&format!("0 0 rmoveto {text}")));
+            assert!(long.len() > 1);
+            assert_eq!(long, drawn, "{short}");
+        }
+    }
+
+    #[test]
+    fn widths_and_hints_are_not_drawn() {
+        let expected = draw("10 20 rmoveto 30 hlineto");
+        for text in [
+            "777 10 20 rmoveto 30 hlineto",
+            "777 1 2 hstem 10 20 rmoveto 30 hlineto",
+            // Nine of them need two bytes, which could be instructions.
+            "1 2 3 4 5 6 7 8 hstem 1 2 3 4 5 6 7 8 9 10 hintmask #15 #15 10 20 rmoveto 30 hlineto",
+        ] {
+            assert_eq!(draw(text), expected, "{text}");
+        }
+        assert_eq!(draw("777 endchar"), []);
+    }
+
+    #[test]
+    fn subroutines() {
+        // They count from -107.
+        let glyphs = [
+            "10 20 rmoveto -107 callsubr 5 hlineto",
+            "10 20 rmoveto -107 callgsubr 5 hlineto",
+            "10 20 rmoveto -106 callsubr",
+        ];
+        let local = ["30 hlineto return", "-106 callsubr"];
+        let global = ["30 hlineto endchar"];
+        let font = font(&glyphs, &local, &global);
+        let cff = Cff::parse(&font).unwrap();
+        let outline = |glyph: u16| cff.outline(&font, glyph, None).unwrap().segments;
+        assert_eq!(outline(0), draw("10 20 rmoveto 30 hlineto 5 hlineto"));
+        // The end is the end, even in there.
+        assert_eq!(outline(1), draw("10 20 rmoveto 30 hlineto"));
+        // One that uses itself stops at some point.
+        assert_eq!(outline(2), draw("10 20 rmoveto"));
+        assert!(cff.outline(&font, 3, None).is_none());
+    }
+
+    #[test]
+    fn fonts_with_parts() {
+        // The two parts have different subroutines with the same number.
+        let glyphs = index(&programs(&["0 0 rmoveto -107 callsubr"; 3]), false);
+        let parts = ["10 hlineto", "20 hlineto"].map(|text| index(&programs(&[text]), false));
+        let selections = [
+            vec![0, 0, 1, 1],
+            [
+                vec![3],
+                words(&[2, 0]),
+                vec![0],
+                words(&[1]),
+                vec![1],
+                words(&[3]),
+            ]
+            .concat(),
+        ];
+        for select in selections {
+            let head = |glyphs: usize, array: usize, select: usize| {
+                let top = format!("{array} FDArray {select} FDSelect {glyphs} CharStrings");
+                let lists = [vec![vec![]], vec![code(&top)], vec![], vec![]];
+                [
+                    vec![1, 0, 4, 2],
+                    lists.map(|list| index(&list, false)).concat(),
+                ]
+                .concat()
+            };
+            let array = |start: usize| {
+                let second = start + 4 + parts[0].len();
+                let dicts = [start, second].map(|at| code(&format!("4 {at} Private")));
+                index(&dicts, false)
+            };
+            let start = head(0, 0, 0).len();
+            let array_at = start + glyphs.len();
+            let select_at = array_at + array(0).len();
+            let head = head(start, array_at, select_at);
+            let array = array(select_at + select.len());
+            let mut font = [head, glyphs.clone(), array, select].concat();
+            for part in &parts {
+                font.extend([&code("4 Subrs"), part].map(|part| &part[..]).concat());
+            }
+            let cff = Cff::parse(&font).unwrap();
+            let drawn = [0, 1, 2].map(|glyph| cff.outline(&font, glyph, None).unwrap().segments);
+            let [short, long] = [10, 20].map(|x| draw(&format!("0 0 rmoveto {x} hlineto")));
+            assert_eq!(drawn, [short, long.clone(), long]);
+        }
+    }
+
+    #[test]
+    fn variable_outlines() {
+        // One region is for heavy forms, and the other one for light ones.
+        let regions = words(&[1, 2, 0, 0x4000, 0x4000, -0x4000, -0x4000, 0]);
+        let lists = [&[0, 0, 1, 0][..], &[0, 0, 2, 0, 1]].map(words);
+        let [first, second] = lists;
+        let store = table![1, far(regions), 2, far(first), far(second)];
+        let glyphs = index(
+            &programs(&[
+                "100 200 10 20 2 blend rmoveto 30 hlineto",
+                "1 vsindex 100 10 -10 1 blend 0 rmoveto",
+            ]),
+            true,
+        );
+        let top = |glyphs: usize, array: usize, store: usize| {
+            code(&format!(
+                "{glyphs} CharStrings {array} FDArray {store} vstore"
+            ))
+        };
+        let head = |top: Vec<u8>| {
+            let size = words(&[top.len() as i32]);
+            [vec![2, 0, 5], size, top, index(&[], true)].concat()
+        };
+        let array = index(&[code("0 0 Private")], true);
+        let start = head(top(0, 0, 0)).len();
+        let array_at = start + glyphs.len();
+        let head = head(top(start, array_at, array_at + array.len()));
+        let length = words(&[store.len() as i32]);
+        let font = [head, glyphs, array, length, store].concat();
+
+        let cff = Cff::parse_second(&font).unwrap();
+        assert!(cff.is_second());
+        let drawn = |glyph: u16, place: f64| {
+            let table = cff.changes(&font).unwrap();
+            let shares = variations::shares(table, &[place]).unwrap();
+            let changes = Changes::new(table, &shares);
+            cff.outline(&font, glyph, Some(changes)).unwrap().segments
+        };
+        assert_eq!(drawn(0, 0.0), draw("100 200 rmoveto 30 hlineto"));
+        assert_eq!(drawn(0, 0.5), draw("105 210 rmoveto 30 hlineto"));
+        assert_eq!(drawn(1, 1.0), draw("110 0 rmoveto"));
+        assert_eq!(drawn(1, -1.0), draw("90 0 rmoveto"));
+    }
+}

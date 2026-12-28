@@ -135,3 +135,58 @@ fn decode(bytes: &[u8], platform: u16) -> Option<String> {
     let units = units.map(|unit| u16::from_be_bytes(*unit));
     char::decode_utf16(units).collect::<Result<_, _>>().ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::font::sample::names;
+
+    #[test]
+    fn what_names_mean() {
+        let table = names(&[
+            (3, 1, "Moonforge Semi"),
+            (3, 4, "Moonforge Semi Bold"),
+            (3, 6, "Moonforge-SemiBold"),
+            (3, 16, "Moonforge"),
+            (1, 4, "Moonforge Mac"),
+        ]);
+        let names = Names::read(&table);
+        let meaning = |name: &str| {
+            let name = name.to_lowercase();
+            [false, true].map(|is_postscript| names.meaning(&name, is_postscript))
+        };
+        assert_eq!(meaning("moonforge semi"), [Called::Family; 2]);
+        // It depends on the outlines which name is the right one.
+        let (right, wrong) = (Called::Exactly, Called::Loosely);
+        assert_eq!(meaning("Moonforge Semi Bold"), [right, wrong]);
+        assert_eq!(meaning("Moonforge-SemiBold"), [wrong, right]);
+        assert_eq!(meaning("Moonforge"), [wrong; 2]);
+        assert_eq!(meaning("Moonforge Mac"), [wrong; 2]);
+        assert_eq!(meaning("Calypso"), [Called::No; 2]);
+    }
+
+    #[test]
+    fn without_names_for_windows() {
+        let names = Names::read(&names(&[(1, 1, "Calypso"), (1, 1, "Calypsö")]));
+        assert_eq!(names.families, ["calypso"]);
+        assert_eq!(names.meaning("calypso", false), Called::Family);
+    }
+
+    #[test]
+    fn forms_have_their_own_names() {
+        let table = names(&[
+            (3, 1, "Moonforge"),
+            (3, 4, "Moonforge Regular"),
+            (3, 256, "Heavy"),
+            (3, 257, "Moonforge-Heavy"),
+        ]);
+        let mut usual = Names::read(&table);
+        usual.add_form(&table, None, None, true);
+        assert_eq!(usual.full, ["moonforge regular"]);
+        let mut heavy = Names::read(&table);
+        heavy.add_form(&table, Some(256), Some(257), false);
+        assert_eq!(heavy.families, ["moonforge"]);
+        assert_eq!(heavy.full, ["moonforge heavy"]);
+        assert_eq!(heavy.postscript, ["moonforge-heavy"]);
+    }
+}

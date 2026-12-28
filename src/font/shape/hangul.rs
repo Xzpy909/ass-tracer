@@ -129,6 +129,7 @@ impl Font {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::font::sample::Sample;
 
     #[test]
     fn blocks_have_letters() {
@@ -144,5 +145,20 @@ mod tests {
         assert_eq!(letters('a'), None);
         // An old letter.
         assert_eq!(block('\u{1113}', '\u{1161}', None), None);
+    }
+    #[test]
+    fn syllables_are_one_character_if_possible() {
+        let letters = "\u{1112}\u{1161}\u{11ab}";
+        let whole = Sample::new("한하\u{25cc}\u{302e}");
+        assert_eq!(whole.shape(letters), "한");
+        assert_eq!(whole.shape("하\u{11ab}"), "한");
+        assert_eq!(whole.shape("하"), "하");
+        // Fonts for old texts have the letters.
+        let parts = Sample::new(letters);
+        assert_eq!(parts.shape("한"), letters);
+        assert_eq!(parts.shape(letters), letters);
+        // The mark for a tone is drawn on the left.
+        assert_eq!(whole.shape("한\u{302e}하"), "\u{302e}한하");
+        assert_eq!(whole.shape("\u{302e}"), "\u{302e}\u{25cc}");
     }
 }

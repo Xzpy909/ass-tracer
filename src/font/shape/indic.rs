@@ -731,3 +731,97 @@ pub(super) fn replace(font: &Font, rules: &mut Layout, buffer: &mut Buffer, opti
     let last = options.last_features(Engine::Indic);
     rules.stage(buffer, &[&presentation[..], &last].concat());
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::font::sample::{Sample, coverage, ligature, rules, table};
+
+    /// The letters ka, ra and ssa, the signs for no vowel, i, aa and a nasal
+    /// sound, joiners, and a dotted circle. What the font can make of them are
+    /// "k" for half a ka, "r" for a ra on another letter, "b" for one below,
+    /// and "K" for ka and ssa together.
+    const CHARS: &str =
+        "\u{915}\u{930}\u{937}\u{94d}\u{93f}\u{93e}\u{902}\u{200c}\u{200d}\u{25cc}krbK";
+    const KA: char = '\u{915}';
+    const RA: char = '\u{930}';
+    const SSA: char = '\u{937}';
+
+    /// Shapes a text that is made of the letters and of short names for signs:
+    /// a dot for no vowel, "i", "A", "n", and "-" and "+" for the joiners.
+    fn shape(features: &[&[u8; 4]], text: &str) -> String {
+        let font = Sample::new(CHARS);
+        let ids = |text: &str| font.ids(text);
+        let rule = |tag: &[u8; 4]| match tag {
+            b"half" => ligature(&ids("\u{915}\u{94d}"), ids("k")[0]),
+            b"rphf" => ligature(&ids("\u{930}\u{94d}"), ids("r")[0]),
+            b"blwf" => ligature(&ids("\u{94d}\u{930}"), ids("b")[0]),
+            b"akhn" => ligature(&ids("\u{915}\u{94d}\u{937}"), ids("K")[0]),
+            _ => (1, 0, table![1, coverage(&[]), 0]),
+        };
+        let lookups = features.iter().map(|tag| rule(tag)).collect();
+        let numbers: Vec<i32> = (0..features.len() as i32).collect();
+        let list: Vec<_> = features.iter().copied().zip(numbers.chunks(1)).collect();
+        let font = font.clone().with(b"GSUB", rules(b"dev2", &list, lookups));
+        let signs = [
+            ('.', '\u{94d}'),
+            ('i', '\u{93f}'),
+            ('A', '\u{93e}'),
+            ('n', '\u{902}'),
+            ('-', '\u{200c}'),
+            ('+', '\u{200d}'),
+        ];
+        let translate = |c: char, forth: bool| {
+            let pair = signs
+                .iter()
+                .find(|pair| if forth { pair.0 == c } else { pair.1 == c });
+            pair.map_or(c, |pair| if forth { pair.1 } else { pair.0 })
+        };
+        let text: String = text.chars().map(|c| translate(c, true)).collect();
+        font.shape(&text)
+            .chars()
+            .map(|c| translate(c, false))
+            .collect()
+    }
+
+    #[test]
+    fn the_vowel_i_is_on_the_left() {
+        let none = &[b"none"];
+        assert_eq!(shape(none, &format!("{KA}i")), format!("i{KA}"));
+        assert_eq!(shape(none, &format!("{KA}A")), format!("{KA}A"));
+        assert_eq!(shape(none, &format!("{KA}in{RA}i")), format!("i{KA}ni{RA}"));
+        // It stays behind a letter that keeps its sign for no vowel.
+        let text = format!("{KA}.{SSA}i");
+        assert_eq!(shape(none, &text), format!("{KA}.i{SSA}"));
+        assert_eq!(shape(&[b"half"], &text), format!("ik{SSA}"));
+        assert_eq!(shape(&[b"akhn"], &text), "iK");
+        // The non-joiner asks for the sign to be seen.
+        let text = format!("{KA}.-{SSA}i");
+        assert_eq!(shape(&[b"half"], &text), format!("{KA}.i{SSA}"));
+    }
+
+    #[test]
+    fn a_ra_turns_into_a_mark() {
+        let text = format!("{RA}.{KA}iA");
+        assert_eq!(shape(&[b"rphf"], &text), format!("i{KA}Ar"));
+        assert_eq!(shape(&[b"none"], &text), format!("{RA}.i{KA}A"));
+        // The signs at the end stay behind it.
+        let text = format!("{RA}.{KA}n");
+        assert_eq!(shape(&[b"rphf"], &text), format!("{KA}rn"));
+        // Alone it is a letter.
+        assert_eq!(shape(&[b"rphf"], &format!("{RA}.")), format!("{RA}."));
+        // Behind another letter it is a mark below it.
+        let text = format!("{KA}.{RA}i");
+        assert_eq!(shape(&[b"blwf"], &text), format!("i{KA}b"));
+    }
+
+    #[test]
+    fn signs_without_a_letter_get_a_circle() {
+        assert_eq!(shape(&[b"none"], "A"), "\u{25cc}A");
+        assert_eq!(shape(&[b"none"], "i"), "i\u{25cc}");
+        assert_eq!(shape(&[b"none"], &format!("{KA}A.")), format!("{KA}A."));
+        assert_eq!(
+            shape(&[b"none"], &format!("{KA}ni")),
+            format!("{KA}ni\u{25cc}")
+        );
+    }
+}

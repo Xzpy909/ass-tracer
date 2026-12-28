@@ -144,3 +144,31 @@ pub(super) fn replace(font: &Font, rules: &mut Layout, buffer: &mut Buffer, opti
     let last = options.last_features(Engine::Khmer);
     rules.stage(buffer, &[&presentation[..], &last].concat());
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::font::sample::{Sample, ligature, rules};
+
+    #[test]
+    fn some_parts_are_on_the_left() {
+        // The letters ka and ro, the sign that puts a letter below another
+        // one, the vowels e and oo, and a circle. The font has "r" for a ro
+        // below a letter, and "k" for a ka.
+        let font = Sample::new("\u{1780}\u{179a}\u{17d2}\u{17c1}\u{17c4}\u{17b6}\u{25cc}rk");
+        let below = [("\u{17d2}\u{179a}", 'r'), ("\u{17d2}\u{1780}", 'k')];
+        let below = below.map(|(parts, new)| ligature(&font.ids(parts), font.id(new)));
+        let features: [(&[u8; 4], &[i32]); 2] = [(b"pref", &[0]), (b"blwf", &[1])];
+        let table = rules(b"khmr", &features, below.to_vec());
+        let font = font.with(b"GSUB", table);
+        assert_eq!(font.shape("\u{1780}\u{17c1}"), "\u{17c1}\u{1780}");
+        // This vowel is on both sides.
+        let shaped = font.shape("\u{1780}\u{17c4}");
+        assert_eq!(shaped, "\u{17c1}\u{1780}\u{17c4}");
+        // The ro moves, but no other letter.
+        assert_eq!(font.shape("\u{1780}\u{17d2}\u{179a}"), "r\u{1780}");
+        assert_eq!(font.shape("\u{179a}\u{17d2}\u{1780}"), "\u{179a}k");
+        let shaped = font.shape("\u{1780}\u{17d2}\u{179a}\u{17c1}");
+        assert_eq!(shaped, "\u{17c1}r\u{1780}");
+        assert_eq!(font.shape("\u{17c1}"), "\u{17c1}\u{25cc}");
+    }
+}

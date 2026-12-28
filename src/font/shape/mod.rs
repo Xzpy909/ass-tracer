@@ -299,10 +299,10 @@ impl Font {
         let table = |tag| self.table(tag).unwrap_or_default();
         let [gsub, gpos] = &self.lookups;
         let (script, place) = (options.script, &self.place);
-        let mut rules = Layout::new(table(b"GSUB"), gsub, false, script, place);
+        let mut rules = Layout::new(table(b"GSUB"), gsub, false, script, place, text.len());
         let changes = self.changes(Store::Places).filter(|_| !place.is_empty());
-        let mut places =
-            Layout::new(table(b"GPOS"), gpos, true, script, place).with_changes(changes);
+        let mut places = Layout::new(table(b"GPOS"), gpos, true, script, place, text.len())
+            .with_changes(changes);
         let engine = Engine::new(options.script, rules.script);
         let first = options.first_features();
         // The rules are for the direction in which a script is normally
@@ -496,5 +496,107 @@ impl Font {
             '\u{202f}' => space / 2.0,
             _ => return None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::font::sample::{Sample, coverage, rules, table, words};
+
+    const LATIN: Options = Options {
+        right_to_left: false,
+        script: *b"latn",
+        ligatures: true,
+        kerning: true,
+        vertical: false,
+    };
+
+    fn shape(font: &Sample, text: &str, options: Options) -> Vec<Placed> {
+        let text: Vec<char> = text.chars().collect();
+        font.font().shape(&[], &text, &[], options)
+    }
+
+    #[test]
+    fn spaces_and_invisible_characters() {
+        let font = Sample::new("a 1.\u{2010}")
+            .with_box(' ', [0, 0, 0, 0], 250)
+            .with_box('1', [0, 0, 500, 700], 500);
+        let place = |text: &str| -> Vec<(Option<u16>, f64)> {
+            let placed = shape(&font, text, LATIN).into_iter();
+            placed
+                .map(|placed| (placed.glyph, placed.advance))
+                .collect()
+        };
+        // An em space, one as wide as a digit, and one that does not break.
+        assert_eq!(place("\u{2003}\u{2007}"), [(None, 1000.0), (None, 500.0)]);
+        assert_eq!(place(" \u{a0}"), [(Some(2), 250.0), (None, 250.0)]);
+        // A hyphen that does not break either.
+        assert_eq!(place("\u{2011}"), [(Some(5), 1000.0)]);
+        assert_eq!(place("a\u{200b}a")[1], (None, 0.0));
+        // Nothing is known about this one.
+        assert_eq!(place("b"), [(Some(0), 1000.0)]);
+    }
+
+    #[test]
+    fn brackets_are_mirrored() {
+        let font = Sample::new("()\u{5d0}ab12");
+        assert_eq!(font.shape("(\u{5d0})"), ")\u{5d0}(");
+        let options = Options {
+            right_to_left: true,
+            ..LATIN
+        };
+        // The order in which they are read stays the same.
+        let ids = |text: &str| -> Vec<u16> {
+            let placed = shape(&font, text, options).into_iter();
+            placed.filter_map(|placed| placed.glyph).collect()
+        };
+        assert_eq!(ids("(ab)"), [2, 4, 5, 1]);
+    }
+
+    #[test]
+    fn some_rules_are_for_one_direction() {
+        // From right to left, "a" has another glyph.
+        let other = (1, 0, table![1, coverage(&[1]), 1]);
+        let table = rules(b"latn", &[(b"rtla", &[0])], vec![other]);
+        let font = Sample::new("abc").with(b"GSUB", table);
+        let first = |right_to_left: bool| {
+            let options = Options {
+                right_to_left,
+                ..LATIN
+            };
+            shape(&font, "a1", options)[0].glyph
+        };
+        assert_eq!([false, true].map(first), [Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn vertical_text() {
+        // The font says how high its letters are, and has another glyph for
+        // the long vowel sign.
+        let mut vhea = vec![0; 34];
+        vhea.extend(words(&[1]));
+        let other = (1, 0, table![1, coverage(&[3]), 1]);
+        let font = Sample::new("a\u{3042}\u{30fc}|")
+            .with(b"vhea", vhea)
+            .with(b"vmtx", words(&[1250, 0]))
+            .with(b"GSUB", rules(b"kana", &[(b"vert", &[0])], vec![other]));
+        let place = |text: &str, vertical: bool| -> Vec<(Option<u16>, f64)> {
+            let options = Options {
+                script: *b"kana",
+                vertical,
+                ..LATIN
+            };
+            let placed = shape(&font, text, options).into_iter();
+            placed
+                .map(|placed| (placed.glyph, placed.advance))
+                .collect()
+        };
+        let text = "a\u{3042}\u{30fc}";
+        let widths = [1, 2, 3].map(|id| (Some(id), 1000.0));
+        assert_eq!(place(text, false), widths);
+        let heights = [(Some(1), 1000.0), (Some(2), 1250.0), (Some(4), 1000.0)];
+        assert_eq!(place(text, true), heights);
+        assert!(!lies_down('a') && lies_down('\u{3042}'));
     }
 }
