@@ -98,6 +98,8 @@ Several threads are used if there is enough to draw. `benches/speed.rs` has all 
 
 libass (ISC license) is the reference for how subtitles should look. Its source was read to learn the rules it follows, but no code was copied.
 
+This is different for HarfBuzz, which libass uses to put letters together: large parts of `src/font/shape` are its code, rewritten in Rust, and the tables for old Arabic fonts are taken from it. [NOTICE](NOTICE) says which parts.
+
 `tools/compare.sh` builds libass, draws the scripts in `tests/scripts` with both, says how much the pictures differ, and measures the speed. This happens on GitHub after each push. For other scripts there is the example `compare`.
 
 A few things are different on purpose. Files with mistakes are understood more often, and letters are never replaced by empty boxes if any font has them.
@@ -110,4 +112,4 @@ What does not work:
 
 ## License
 
-[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), whichever you prefer. The tables in `src/unicode/tables.rs` are made from data of the Unicode Character Database, which is under the [Unicode license](LICENSE-UNICODE).
+[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), whichever you prefer. The tables in `src/unicode/tables.rs` are made from data of the Unicode Character Database, which is under the [Unicode license](LICENSE-UNICODE). What comes from HarfBuzz is under [its license](LICENSE-HARFBUZZ), and data by Microsoft that came with it is under [the MIT license](LICENSE-MICROSOFT). [NOTICE](NOTICE) says which parts these are.

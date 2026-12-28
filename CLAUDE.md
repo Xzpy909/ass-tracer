@@ -10,6 +10,7 @@ Applies to code, comments, tests, commit messages, README.md and every other fil
 - No private information about the owner: real name, personal e-mail, local folder paths, machine details.
 - No real names from the owner's library or from real life, real titles, authors, artists, circles, publishers, other real people.
   Use made-up names in tests, comments and examples ("Whiplash", "Moonforge", "Calypso"…), even when a bug was found on a real file.
+- Exception: license texts and copyright notices of other projects stay exactly as they are, with the names in them (`LICENSE-HARFBUZZ`). The licenses require that.
 
 ## Before pushing
 Read through the diff for anything above.

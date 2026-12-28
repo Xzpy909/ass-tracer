@@ -1,0 +1,44 @@
+ass-tracer
+Copyright 2026 xzpy
+
+https://github.com/Xzpy909/ass-tracer
+
+ass-tracer is under the MIT license (LICENSE-MIT) or the Apache License 2.0
+(LICENSE-APACHE), whichever you prefer. What comes from others is under
+their licenses, which are named below.
+
+
+Data and code from others
+-------------------------
+
+Unicode Character Database, version 15.0.0
+Copyright © 1991-2024 Unicode, Inc.
+Unicode license (LICENSE-UNICODE)
+https://www.unicode.org/ucd/
+The tables in src/unicode/tables.rs are made from it.
+
+HarfBuzz 8.3.0
+"Old MIT" license, with the copyright lines (LICENSE-HARFBUZZ)
+https://github.com/harfbuzz/harfbuzz
+The tables for old Arabic fonts in src/font/cmap.rs are taken from it. Large
+parts of src/font/shape are its code, rewritten in Rust: what syllables look
+like, what each character does in them, how their parts are put in order, and
+the special cases for vowels, for Thai, Korean and Arabic, and for marks in
+fonts that do not place them.
+
+Microsoft
+Copyright (c) Microsoft Corporation.
+MIT license (LICENSE-MICROSOFT)
+https://github.com/harfbuzz/harfbuzz/tree/main/src/ms-use
+Changes to the Unicode data for scripts with syllables, and vowels that look
+like others, in src/font/shape/universal.rs and src/font/shape/characters.rs.
+They came with HarfBuzz.
+
+
+Projects this library learned from
+----------------------------------
+
+libass (ISC license)
+https://github.com/libass/libass
+The reference for how subtitles should look. Its source was read to learn the
+rules it follows, but no code was copied.
