@@ -7,7 +7,21 @@ use crate::script::ScriptInfo;
 
 /// The distances from the edges of the picture to those of the video, in
 /// pixels. They are negative where the video is larger than the picture.
+///
+/// ```
+/// use ass_tracer::{Margins, Renderer};
+///
+/// // A video of 1920 by 800 on a screen with black bars.
+/// let mut margins = Margins::default();
+/// margins.top = 140;
+/// margins.bottom = 140;
+/// margins.usable = true;
+///
+/// let mut renderer = Renderer::new(1920, 1080);
+/// renderer.set_margins(margins);
+/// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Margins {
     /// The distance from the left edge.
     pub left: i32,

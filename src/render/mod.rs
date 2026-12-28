@@ -154,6 +154,9 @@ struct Known {
 impl Renderer {
     /// Creates a renderer for pictures of this size, which is the size at which
     /// the video is shown, unless there are [margins](Self::set_margins).
+    ///
+    /// Both sides are at least 1 and at most 32,768. Other numbers are brought
+    /// into that range, and [`Frame`] says what the size is.
     pub fn new(width: u32, height: u32) -> Self {
         let (width, height) = (width.clamp(1, MAX_SIDE), height.clamp(1, MAX_SIDE));
         Self {
@@ -178,7 +181,8 @@ impl Renderer {
         }
     }
 
-    /// Changes the size of the pictures, for example when a window does.
+    /// Changes the size of the pictures, for example when a window does. It has
+    /// the same limits as in [`Renderer::new`].
     pub fn set_size(&mut self, width: u32, height: u32) {
         let (width, height) = (width.clamp(1, MAX_SIDE), height.clamp(1, MAX_SIDE));
         if (width, height) != (self.width, self.height) {
@@ -208,7 +212,7 @@ impl Renderer {
 
     /// Sets the size at which the video is stored. It matters for videos with
     /// pixels that are not square, and for scripts whose outlines are not
-    /// scaled.
+    /// scaled. If one side is zero, the size is unknown again.
     pub fn set_video_size(&mut self, width: u32, height: u32) {
         let size = Some((width, height)).filter(|(w, h)| *w > 0 && *h > 0);
         if change(&mut self.video_size, size) {
@@ -259,7 +263,8 @@ impl Renderer {
         self.fonts.add(data)
     }
 
-    /// Adds the fonts that are embedded in a script.
+    /// Adds the fonts that are embedded in a script. Returns how many typefaces
+    /// could be read.
     pub fn add_script_fonts(&mut self, script: &Script) -> usize {
         script
             .fonts

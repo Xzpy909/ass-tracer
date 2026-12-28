@@ -12,6 +12,7 @@ use crate::raster;
 /// To paint it, go through all pixels of `area` and mix the colour into each
 /// of them, as much as the mask and `opacity` together say.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Layer {
     /// The pixels of the picture that it covers.
     pub area: Rect,

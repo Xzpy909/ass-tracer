@@ -6,7 +6,8 @@ mod common;
 use std::time::Duration;
 
 use ass_tracer::{
-    Color, ColorMatrix, ColorSpace, Frame, Margins, Rect, Renderer, Rgb, Script, StyleOverrides,
+    Color, ColorMatrix, ColorSpace, Frame, Layer, Margins, Rect, Renderer, Rgb, Script,
+    StyleOverrides, Tag,
 };
 use common::*;
 
@@ -143,6 +144,17 @@ fn drawing_in_another_thread() {
     assert!(thread.join().unwrap() == expected);
 }
 
+/// Apps rely on this, and a new private field could take it away.
+#[test]
+fn everything_can_be_shared_between_threads() {
+    fn check<T: Send + Sync + 'static>() {}
+    check::<Renderer>();
+    check::<Script>();
+    check::<Layer>();
+    check::<Frame>();
+    check::<Tag<'static>>();
+}
+
 #[test]
 fn painting_layers() {
     let script = script("1,1,1,2,10,10,10", &MOVING);
@@ -251,10 +263,9 @@ fn moving_visible_text() {
     assert!(renderer.render(&script, 7000) == fresh(&script, 7000));
     // The controls of a player cover the lowest 40 rows, but no text.
     script.events[1].margin_v = 5;
-    renderer.set_overrides(StyleOverrides {
-        raised: 0.4,
-        ..StyleOverrides::default()
-    });
+    let mut overrides = StyleOverrides::default();
+    overrides.raised = 0.4;
+    renderer.set_overrides(overrides);
     let frame = renderer.render(&script, 7000);
     assert_eq!(bounds(&frame, WHITE), Some([96, 48, 104, 55]));
     assert_eq!(bounds(&frame, GREEN), Some([16, 86, 24, 93]));
@@ -269,11 +280,9 @@ fn black_bars() {
     renderer.add_font(&font("Blocks"));
     let events = ["a", r"{\an8}b", r"{\pos(100,50)}c", r"{\pos(180,-3)}d"];
     let script = script("1,0,0,2,10,10,10", &events);
-    let mut margins = Margins {
-        top: 50,
-        bottom: 50,
-        ..Margins::default()
-    };
+    let mut margins = Margins::default();
+    margins.top = 50;
+    margins.bottom = 50;
     renderer.set_margins(margins);
     let frame = renderer.render(&script, 0);
     // The baselines are at 50 + 88, 50 + 18 and 50 + 48. The last one is
@@ -296,28 +305,26 @@ fn wishes_of_viewers() {
         g: 255,
         b: 0,
     };
-    renderer.set_overrides(StyleOverrides {
-        // The screen of the script has 100 units instead of 288.
-        font_size: Some(57.6),
-        primary: Some(Color {
-            rgb: yellow,
-            alpha: 0,
-        }),
-        outline: Some(0.0),
-        margin_v: Some(0),
-        ..StyleOverrides::default()
+    let mut overrides = StyleOverrides::default();
+    // The screen of the script has 100 units instead of 288.
+    overrides.font_size = Some(57.6);
+    overrides.primary = Some(Color {
+        rgb: yellow,
+        alpha: 0,
     });
+    overrides.outline = Some(0.0);
+    overrides.margin_v = Some(0);
+    renderer.set_overrides(overrides);
     let frame = renderer.render(&script, 0);
     assert_eq!(bounds(&frame, [255, 255, 0, 255]), Some([92, 82, 108, 96]));
     // What has a place is as it was.
     assert_eq!(bounds(&frame, WHITE), Some([96, 21, 104, 28]));
     assert_eq!(bounds(&frame, RED), Some([95, 20, 105, 29]));
 
-    renderer.set_overrides(StyleOverrides {
-        size: 2.0,
-        raised: 0.5,
-        ..StyleOverrides::default()
-    });
+    let mut overrides = StyleOverrides::default();
+    overrides.size = 2.0;
+    overrides.raised = 0.5;
+    renderer.set_overrides(overrides);
     let frame = renderer.render(&script, 0);
     // From 90, half of the way to the top, the baseline is four units higher.
     assert_eq!(bounds(&frame, WHITE), Some([92, 21, 108, 41]));

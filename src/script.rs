@@ -6,8 +6,9 @@ use crate::embedded::{Decoder, EmbeddedFile, is_data};
 use crate::events::Events;
 use crate::number::{field, float, int};
 
-/// A subtitle script.
+/// A subtitle script. [`Script::default`] is an empty one.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct Script {
     /// The settings from `[Script Info]`.
     pub info: ScriptInfo,
@@ -25,6 +26,7 @@ pub struct Script {
 
 /// The settings from `[Script Info]`.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct ScriptInfo {
     /// `PlayResX`, if it is above zero. See [`ScriptInfo::play_res`].
     pub play_res_x: Option<u32>,
@@ -48,6 +50,7 @@ pub struct ScriptInfo {
 
 /// How long lines are broken.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum WrapStyle {
     /// 0: into lines of similar length, the upper ones longer.
     #[default]
@@ -61,7 +64,10 @@ pub enum WrapStyle {
 }
 
 /// The look of a line. Sizes are in script pixels.
+///
+/// To make one, change what should be different from [`Style::default`].
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Style {
     /// The name that events refer to.
     pub name: String,
@@ -113,6 +119,7 @@ pub struct Style {
 
 /// What is drawn around the text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum BorderStyle {
     /// 1: an outline and a shadow.
     #[default]
@@ -124,7 +131,23 @@ pub enum BorderStyle {
 }
 
 /// A line of text and when to show it.
+///
+/// Apps can make their own:
+///
+/// ```
+/// use ass_tracer::{Event, Script};
+///
+/// let mut event = Event::default();
+/// event.start = 1000;
+/// event.end = 2500;
+/// event.text = r"{\an8}Hello".to_owned();
+///
+/// let mut script = Script::default();
+/// script.events.push(event);
+/// assert_eq!(script.events.at(2000).count(), 1);
+/// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Event {
     /// Whether this is a `Comment`, which is never shown.
     pub comment: bool,
@@ -155,6 +178,7 @@ pub struct Event {
 
 /// A movement from the `Effect` field of an event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Effect {
     /// The text moves sideways on one line.
     Banner {
@@ -180,7 +204,8 @@ pub enum Effect {
 }
 
 /// Something in the script that could not be read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Warning {
     /// The line, counted from 1.
     pub line: usize,
@@ -190,6 +215,7 @@ pub struct Warning {
 
 /// The kind of problem in a [`Warning`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum WarningKind {
     /// The file is not valid Unicode. Replacement characters were put in.
     /// Always reported for line 1.

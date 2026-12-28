@@ -114,13 +114,10 @@ fn set_options(renderer: &mut Renderer, options: &[&str]) -> Result<(), Box<dyn 
                 let [left, top, right, bottom] = sides[..] else {
                     return Err("there are four margins".into());
                 };
-                margins = Margins {
-                    left,
-                    top,
-                    right,
-                    bottom,
-                    ..margins
-                };
+                margins.left = left;
+                margins.top = top;
+                margins.right = right;
+                margins.bottom = bottom;
             }
             "video" => {
                 let (width, height) = value.split_once(',').ok_or("a video has two sizes")?;
@@ -136,29 +133,26 @@ fn set_options(renderer: &mut Renderer, options: &[&str]) -> Result<(), Box<dyn 
                         alpha,
                     })
                 };
-                overrides = StyleOverrides {
-                    font_name: Some("TeXGyreTermes".into()),
-                    font_size: Some(24.0),
-                    primary: color(255, 255, 0, 0),
-                    secondary: color(0, 255, 255, 0),
-                    outline_color: color(0, 0, 128, 0),
-                    shadow_color: color(64, 0, 64, 128),
-                    weight: Some(700),
-                    italic: Some(true),
-                    underline: Some(true),
-                    strike_out: Some(false),
-                    scale_x: Some(1.1),
-                    scale_y: Some(0.9),
-                    spacing: Some(1.0),
-                    border_style: Some(BorderStyle::Outline),
-                    outline: Some(3.0),
-                    shadow: Some(2.0),
-                    alignment: Some(1),
-                    margin_l: Some(40),
-                    margin_r: Some(20),
-                    margin_v: Some(30),
-                    ..overrides
-                }
+                overrides.font_name = Some("TeXGyreTermes".into());
+                overrides.font_size = Some(24.0);
+                overrides.primary = color(255, 255, 0, 0);
+                overrides.secondary = color(0, 255, 255, 0);
+                overrides.outline_color = color(0, 0, 128, 0);
+                overrides.shadow_color = color(64, 0, 64, 128);
+                overrides.weight = Some(700);
+                overrides.italic = Some(true);
+                overrides.underline = Some(true);
+                overrides.strike_out = Some(false);
+                overrides.scale_x = Some(1.1);
+                overrides.scale_y = Some(0.9);
+                overrides.spacing = Some(1.0);
+                overrides.border_style = Some(BorderStyle::Outline);
+                overrides.outline = Some(3.0);
+                overrides.shadow = Some(2.0);
+                overrides.alignment = Some(1);
+                overrides.margin_l = Some(40);
+                overrides.margin_r = Some(20);
+                overrides.margin_v = Some(30);
             }
             _ => return Err(format!("unknown option {option}").into()),
         }

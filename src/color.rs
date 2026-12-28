@@ -32,6 +32,7 @@ pub struct ColorSpace {
 
 /// The standards for calculating brightness from red, green and blue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ColorMatrix {
     /// ITU-R BT.601, for videos of a low resolution.
     Bt601,
