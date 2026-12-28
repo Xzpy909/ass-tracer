@@ -10,7 +10,7 @@ use super::syllables::{
     reverse_left_vowels, roles,
 };
 use super::table::{Buffer, JOINER, Layout, MARKED, NON_JOINER, SYLLABLE, bit};
-use super::{Font, Glyph, Hidden, Options};
+use super::{Engine, Features, Font, Glyph, Hidden, Options};
 use crate::unicode::{self, Syllabic, sides};
 
 roles! {
@@ -723,14 +723,11 @@ pub(super) fn replace(font: &Font, rules: &mut Layout, buffer: &mut Buffer, opti
     for range in ranges(&buffer.glyphs) {
         script.finish(buffer, range);
     }
-    let ligatures: &[&[u8; 4]] = if options.ligatures { &[b"clig"] } else { &[] };
-    rules.stage(
-        buffer,
-        &[
-            (CAREFUL | MARKED, &[b"init"]),
-            (CAREFUL, &[b"pres", b"abvs", b"blws", b"psts", b"haln"]),
-            (0, &[b"rlig", b"calt", b"rclt"]),
-            (0, ligatures),
-        ],
-    );
+    let presentation: [Features; 3] = [
+        (CAREFUL | MARKED, &[b"init"]),
+        (CAREFUL, &[b"pres", b"abvs", b"blws", b"psts", b"haln"]),
+        (0, &[b"rlig", b"calt", b"rclt"]),
+    ];
+    let last = options.last_features(Engine::Indic);
+    rules.stage(buffer, &[&presentation[..], &last].concat());
 }

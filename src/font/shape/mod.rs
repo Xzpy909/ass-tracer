@@ -18,12 +18,12 @@ mod table;
 mod thai;
 mod universal;
 
-use super::Font;
+use super::{Font, Store};
 use crate::unicode::{self, Mark};
 use gpos::Position;
 pub(super) use lookup::Lookups;
 use syllables::{Place, Roles, Syllable};
-use table::{ALWAYS, Buffer, Gdef, Layout, MARKED, RANDOM};
+use table::{ALWAYS, Buffer, Gdef, JOINER, Layout, MARKED, NON_JOINER, RANDOM};
 
 /// How to shape a piece of text.
 #[derive(Clone, Copy, Debug)]
@@ -229,6 +229,9 @@ impl Engine {
 /// Names of features, and how to apply them.
 type Features<'a> = (u8, &'a [&'a [u8; 4]]);
 
+/// The same for a single one.
+type Feature = (u8, [u8; 4]);
+
 impl Options {
     /// The features that come before all others.
     fn first_features(self) -> [Features<'static>; 3] {
@@ -244,14 +247,27 @@ impl Options {
         ]
     }
 
-    /// The features that come after all others. Some fonts not only place
-    /// marks with those that are meant for that, but also choose them.
-    fn last_features(self) -> &'static [&'static [u8; 4]] {
-        if self.ligatures {
-            &[b"liga", b"clig", b"abvm", b"blwm", b"mark", b"mkmk"]
+    /// The features that come after all others. Fonts not only place glyphs
+    /// with those that are meant for that, but some also choose them.
+    fn last_features(self, engine: Engine) -> [Features<'static>; 3] {
+        let ligatures: &[&[u8; 4]] = match engine {
+            // In this script, all of these are required.
+            Engine::Khmer => &[b"clig"],
+            _ if !self.ligatures => &[],
+            Engine::Indic => &[b"clig"],
+            _ => &[b"liga", b"clig"],
+        };
+        let places: &[&[u8; 4]] = if self.kerning {
+            &[b"abvm", b"blwm", b"curs", b"dist", b"kern"]
         } else {
-            &[b"abvm", b"blwm", b"mark", b"mkmk"]
-        }
+            &[b"abvm", b"blwm", b"curs", b"dist"]
+        };
+        let flags = if engine == Engine::Arabic { JOINER } else { 0 };
+        [
+            (flags, ligatures),
+            (0, places),
+            (JOINER | NON_JOINER, &[b"mark", b"mkmk"]),
+        ]
     }
 }
 
@@ -268,8 +284,11 @@ impl Font {
     ) -> Vec<Placed> {
         let table = |tag| self.table(tag).unwrap_or_default();
         let [gsub, gpos] = &self.lookups;
-        let mut rules = Layout::new(table(b"GSUB"), gsub, false, options.script);
-        let mut places = Layout::new(table(b"GPOS"), gpos, true, options.script);
+        let (script, place) = (options.script, &self.place);
+        let mut rules = Layout::new(table(b"GSUB"), gsub, false, script, place);
+        let changes = self.changes(Store::Places).filter(|_| !place.is_empty());
+        let mut places =
+            Layout::new(table(b"GPOS"), gpos, true, script, place).with_changes(changes);
         let engine = Engine::new(options.script, rules.script);
         let first = options.first_features();
         // The rules are for the direction in which a script is normally
@@ -292,17 +311,18 @@ impl Font {
         }
         let glyphs = self.glyphs(glyphs, engine, options, is_mirrored, [&rules, &places]);
         let mut buffer = Buffer::new(glyphs, Gdef::new(table(b"GDEF")));
+        // Some fonts have other glyphs for some forms of a variable font.
+        rules.stage(&mut buffer, &[(0, &[b"rvrn"])]);
+        let last = options.last_features(engine);
         match engine {
             Engine::Plain | Engine::Hebrew | Engine::Thai => {
-                let general: Features = (0, &[b"ccmp", b"locl", b"rlig", b"calt", b"rclt"]);
-                let last = (0, options.last_features());
-                rules.stage(&mut buffer, &[&first[..], &[general, last]].concat());
+                let general = (0, &[b"ccmp", b"locl", b"rlig", b"calt", b"rclt"][..]);
+                rules.stage(&mut buffer, &[&first[..], &[general], &last].concat());
             }
             Engine::Hangul => {
-                let jamo: Features = (MARKED, &[b"ljmo", b"vjmo", b"tjmo"]);
-                let general: Features = (0, &[b"ccmp", b"locl", b"rlig", b"rclt"]);
-                let last = (0, options.last_features());
-                rules.stage(&mut buffer, &[&first[..], &[jamo, general, last]].concat());
+                let jamo = (MARKED, &[b"ljmo", b"vjmo", b"tjmo"][..]);
+                let general = (0, &[b"ccmp", b"locl", b"rlig", b"rclt"][..]);
+                rules.stage(&mut buffer, &[&first[..], &[jamo, general], &last].concat());
             }
             _ => {
                 rules.stage(&mut buffer, &first);
@@ -312,7 +332,7 @@ impl Font {
                         arabic::replace(self, &mut rules, &mut buffer, options);
                     }
                     Engine::Indic => indic::replace(self, &mut rules, &mut buffer, options),
-                    Engine::Khmer => khmer::replace(self, &mut rules, &mut buffer),
+                    Engine::Khmer => khmer::replace(self, &mut rules, &mut buffer, options),
                     Engine::Myanmar => myanmar::replace(self, &mut rules, &mut buffer, options),
                     _ => {
                         arabic::connect(&mut buffer.glyphs, before, after);
@@ -324,12 +344,8 @@ impl Font {
         // The marks of Hebrew only fit if the font knows about the script.
         let has_places = self.table(b"GPOS").is_some()
             && (engine != Engine::Hebrew || places.script == Some(*b"hebr"));
-        self.place(
-            &mut buffer,
-            engine,
-            options,
-            has_places.then_some(&mut places),
-        );
+        let places = has_places.then_some((&mut places, &rules.used[..]));
+        self.place(&mut buffer, engine, options, places);
         let glyphs = buffer.glyphs.iter().zip(&buffer.positions);
         let mut placed: Vec<Placed> = glyphs
             .map(|(glyph, position)| Placed {
@@ -377,7 +393,8 @@ impl Font {
             }
         }
         let mut glyphs = self.normalize(glyphs, engine, places.has(b"mark"));
-        for glyph in &mut glyphs {
+        // Variants of characters have their glyphs already.
+        for glyph in glyphs.iter_mut().filter(|glyph| glyph.id == 0) {
             let id = self.glyph(glyph.c).or_else(|| {
                 glyph.space = self.space_width(glyph.c);
                 match glyph.c {
@@ -392,13 +409,14 @@ impl Font {
         glyphs
     }
 
-    /// Finds out where the glyphs go.
+    /// Finds out where the glyphs go. The font can have rules for that, which
+    /// belong to the features that were used.
     fn place(
         &self,
         buffer: &mut Buffer,
         engine: Engine,
         options: Options,
-        rules: Option<&mut Layout>,
+        rules: Option<(&mut Layout, &[Feature])>,
     ) {
         for glyph in &buffer.glyphs {
             let advance = glyph.space.unwrap_or_else(|| self.advance(glyph.id));
@@ -411,8 +429,8 @@ impl Font {
         }
         let is_placed = rules.is_some();
         let mut is_kerned = false;
-        if let Some(rules) = rules {
-            rules.position(buffer, options);
+        if let Some((rules, features)) = rules {
+            rules.position(buffer, options, features);
             is_kerned = rules.has(b"kern");
         }
         if options.kerning

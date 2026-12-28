@@ -244,9 +244,20 @@ impl Font {
             |c: char| matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}');
         let mut parts = Vec::with_capacity(glyphs.len());
         for letter in glyphs.chunk_by(|_, next| unicode::is_mark(next.c)) {
-            let stays = engine == Engine::Hangul || letter.iter().any(|glyph| is_selector(glyph.c));
+            let has_variant = letter.iter().any(|glyph| is_selector(glyph.c));
+            let stays = engine == Engine::Hangul || has_variant;
             let is_lazy = letter.len() == 1 && !is_eager;
-            for glyph in letter {
+            let mut next = letter.iter();
+            while let Some(glyph) = next.next() {
+                let selector = next.as_slice().first().filter(|next| is_selector(next.c));
+                if let Some(id) = selector.and_then(|next| self.variant(glyph.c, next.c)) {
+                    parts.push(Glyph {
+                        id,
+                        ..glyph.clone()
+                    });
+                    next.next();
+                    continue;
+                }
                 let start = parts.len();
                 if !stays && !(is_lazy && self.glyph(glyph.c).is_some()) {
                     self.split(glyph, engine, is_lazy, &mut parts);

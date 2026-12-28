@@ -1,0 +1,45 @@
+[Script Info]
+; Moments: 500
+; Choosing fonts by name, weight and slant, and what stands in for missing ones.
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,TeXGyreHeros,36,&H00FFFFFF,&H000000FF,&H00203040,&H80000000,0,0,0,0,100,100,0,0,1,2,0,7,30,30,30,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(20,20)\fnTeXGyreHeros}Moon 0 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(335,20)\fnTeXGyreHeros\b1}Moon 1 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(650,20)\fnTeXGyreHeros\i1}Moon 2 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(965,20)\fnTeXGyreHeros\b1\i1}Moon 3 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(20,104)\fntexgyreheros\b500}Moon 4 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(335,104)\fnTeXGyreHeros-Bold}Moon 5 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(650,104)\fnTeXGyreHeros-BoldItalic}Moon 6 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(965,104)\fnTeXGyreHeros-Bold\b1\i1}Moon 7 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(20,188)\fnTeXGyreTermes-Italic}Moon 8 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(335,188)\fntexgyretermes-regular\b1}Moon 9 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(650,188)\fnTeXGyreTermes-Italic\i1}Moon 10 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(965,188)\fnTeXGyreCursor-Regular\i1}Moon 11 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(20,272)\fnDejaVu Sans}Moon 12 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(335,272)\fnDejaVu Sans\b1}Moon 13 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(650,272)\fnDejaVu Sans\i1}Moon 14 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(965,272)\fnDejaVu Sans\b1\i1}Moon 15 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(20,356)\fnDejaVu Sans Bold}Moon 16 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(335,356)\fnDejaVu Sans Bold\i1}Moon 17 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(650,356)\fnDejaVu Sans\b500}Moon 18 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(965,356)\fnDejaVu Sans\b600}Moon 19 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(20,440)\fnLiberation Sans\b1}Moon 20 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(335,440)\fnLiberation Sans\b1\i1}Moon 21 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(650,440)\fnLiberation Sans\b550}Moon 22 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(965,440)\fnLiberation Sans\b551}Moon 23 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(20,524)\fnMoonforge}Moon 24 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(335,524)\fnMoonforge\b1}Moon 25 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(650,524)\fnMoonforge\i1}Moon 26 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(965,524)\fnWhiplash\b1\i1}Moon 27 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(20,608)\fnTeXGyreCursor\b900}Moon 28 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(335,608)\fnTeXGyreCursor\b100}Moon 29 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(650,608)\fnTeXGyreCursor\b549}Moon 30 ř{\b0\i0} rag
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(965,608)\fnTeXGyreCursor\b551\i1}Moon 31 ř{\b0\i0} rag

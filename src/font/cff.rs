@@ -3,7 +3,8 @@
 
 use std::cmp::Ordering;
 
-use super::reader::{slice, u16_at};
+use super::reader::{slice, u16_at, u32_at};
+use super::variations::Changes;
 use crate::drawing::Point;
 use crate::path::Path;
 
@@ -23,23 +24,49 @@ struct Index {
 pub(super) struct Cff {
     glyphs: Index,
     global: Index,
-    /// The local subroutines of each part of the font. There is one part,
-    /// unless the font is of the kind for Chinese, Japanese or Korean.
-    local: Vec<Index>,
+    /// There is one part, unless the font is of the kind for Chinese, Japanese
+    /// or Korean.
+    parts: Vec<Part>,
     select: Option<usize>,
+    is_second: bool,
+    /// Where the second version of the format says how numbers change in
+    /// variable fonts.
+    changes: Option<usize>,
 }
+
+/// A part of a font.
+#[derive(Clone, Copy, Debug, Default)]
+struct Part {
+    /// Its subroutines.
+    local: Index,
+    /// Which list says how its numbers change.
+    list: u16,
+}
+
+/// Reads the head of a list, and says where the list ends.
+type ReadIndex = fn(&[u8], usize) -> Option<(Index, usize)>;
 
 impl Index {
     /// Reads the index at the offset, and says where it ends.
     fn parse(data: &[u8], offset: usize) -> Option<(Self, usize)> {
         let count = usize::from(u16_at(data, offset)?);
+        Self::with_count(data, offset + 2, count)
+    }
+
+    /// The same for the second version of the format.
+    fn parse_second(data: &[u8], offset: usize) -> Option<(Self, usize)> {
+        let count = u32_at(data, offset)? as usize;
+        Self::with_count(data, offset + 4, count)
+    }
+
+    fn with_count(data: &[u8], offset: usize, count: usize) -> Option<(Self, usize)> {
         if count == 0 {
-            return Some((Self::default(), offset + 2));
+            return Some((Self::default(), offset));
         }
         let index = Self {
             count,
-            offset_size: usize::from(*data.get(offset + 2)?),
-            offsets: offset + 3,
+            offset_size: usize::from(*data.get(offset)?),
+            offsets: offset + 1,
         };
         if !(1..=4).contains(&index.offset_size) {
             return None;
@@ -72,7 +99,7 @@ fn entry(dict: &[u8], wanted: u16) -> Option<Vec<f64>> {
         pos += 1;
         let next = |i: usize| dict.get(pos + i).copied().map(i32::from);
         match byte {
-            0..=21 => {
+            0..=27 => {
                 let mut operator = u16::from(byte);
                 if byte == 12 {
                     operator = 0x0c00 | u16::from(*dict.get(pos)?);
@@ -125,6 +152,23 @@ fn entry(dict: &[u8], wanted: u16) -> Option<Vec<f64>> {
     None
 }
 
+/// The first value of an entry, which is a place in the file.
+fn offset(dict: &[u8], wanted: u16) -> Option<usize> {
+    Some(*entry(dict, wanted)?.first()? as usize)
+}
+
+/// Reads what the glyphs of a part have in common.
+fn part(data: &[u8], dict: &[u8], index: ReadIndex) -> Option<Part> {
+    let private = entry(dict, 18)?;
+    let (size, start) = (*private.first()? as usize, *private.get(1)? as usize);
+    let dict = slice(data, start, size)?;
+    let local = offset(dict, 19).and_then(|relative| index(data, start.checked_add(relative)?));
+    Some(Part {
+        local: local.map_or_else(Index::default, |(index, _)| index),
+        list: offset(dict, 22).unwrap_or(0) as u16,
+    })
+}
+
 impl Cff {
     pub(super) fn parse(data: &[u8]) -> Option<Self> {
         let header = usize::from(*data.get(2)?);
@@ -133,30 +177,62 @@ impl Cff {
         let (_, end) = Index::parse(data, end)?;
         let (global, _) = Index::parse(data, end)?;
         let top = fonts.get(data, 0)?;
-        let offset = |dict: &[u8], operator| Some(*entry(dict, operator)?.first()? as usize);
         let (glyphs, _) = Index::parse(data, offset(top, 17)?)?;
-        let local = |dict: &[u8]| {
-            let private = entry(dict, 18)?;
-            let (size, start) = (*private.first()? as usize, *private.get(1)? as usize);
-            let relative = offset(slice(data, start, size)?, 19)?;
-            Some(Index::parse(data, start.checked_add(relative)?)?.0)
-        };
-        let (mut select, mut locals) = (None, Vec::new());
-        if let Some(array) = offset(top, 0x0c24) {
-            let (parts, _) = Index::parse(data, array)?;
-            select = offset(top, 0x0c25);
-            for i in 0..parts.count.min(256) {
-                locals.push(parts.get(data, i).and_then(local).unwrap_or_default());
-            }
-        } else {
-            locals.push(local(top).unwrap_or_default());
-        }
-        Some(Self {
+        let mut cff = Self {
             glyphs,
             global,
-            local: locals,
-            select,
-        })
+            parts: Vec::new(),
+            select: None,
+            is_second: false,
+            changes: None,
+        };
+        if let Some(array) = offset(top, 0x0c24) {
+            let (parts, _) = Index::parse(data, array)?;
+            cff.select = offset(top, 0x0c25);
+            cff.read_parts(data, parts, Index::parse);
+        } else {
+            let part = part(data, top, Index::parse);
+            cff.parts.push(part.unwrap_or_default());
+        }
+        Some(cff)
+    }
+
+    /// Reads the second version of the format.
+    pub(super) fn parse_second(data: &[u8]) -> Option<Self> {
+        let header = usize::from(*data.get(2)?);
+        let size = usize::from(u16_at(data, 3)?);
+        let top = slice(data, header, size)?;
+        let (global, _) = Index::parse_second(data, header + size)?;
+        let (glyphs, _) = Index::parse_second(data, offset(top, 17)?)?;
+        let (parts, _) = Index::parse_second(data, offset(top, 0x0c24)?)?;
+        let mut cff = Self {
+            glyphs,
+            global,
+            parts: Vec::new(),
+            select: offset(top, 0x0c25),
+            is_second: true,
+            // It starts with its length.
+            changes: offset(top, 24).and_then(|offset| offset.checked_add(2)),
+        };
+        cff.read_parts(data, parts, Index::parse_second);
+        Some(cff)
+    }
+
+    fn read_parts(&mut self, data: &[u8], parts: Index, index: ReadIndex) {
+        for i in 0..parts.count.min(256) {
+            let part = parts.get(data, i).and_then(|dict| part(data, dict, index));
+            self.parts.push(part.unwrap_or_default());
+        }
+    }
+
+    /// Whether this is the second version of the format.
+    pub(super) fn is_second(&self) -> bool {
+        self.is_second
+    }
+
+    /// The part of the table about changes in variable fonts.
+    pub(super) fn changes<'a>(&self, data: &'a [u8]) -> Option<&'a [u8]> {
+        data.get(self.changes?..)
     }
 
     /// Which part of the font a glyph belongs to.
@@ -187,17 +263,28 @@ impl Cff {
         }
     }
 
-    pub(super) fn outline(&self, data: &[u8], glyph: u16) -> Option<Path> {
+    /// Draws a glyph. Variable fonts have changes for it.
+    pub(super) fn outline(
+        &self,
+        data: &[u8],
+        glyph: u16,
+        changes: Option<Changes>,
+    ) -> Option<Path> {
         let part = self.part(data, glyph)?;
+        let part = self.parts.get(part).copied().unwrap_or_default();
         let mut machine = Machine {
             data,
             global: self.global,
-            local: self.local.get(part).copied().unwrap_or_default(),
+            local: part.local,
+            changes,
+            list: part.list,
+            shares: None,
             stack: Vec::with_capacity(48),
             pen: Point::default(),
             path: Path::default(),
             hints: 0,
-            width_seen: false,
+            // Only the first version has it.
+            width_seen: self.is_second,
             steps: 0,
         };
         machine.run(self.glyphs.get(data, usize::from(glyph))?, 0);
@@ -210,6 +297,11 @@ struct Machine<'a> {
     data: &'a [u8],
     global: Index,
     local: Index,
+    /// How numbers change, the list that is used, and how much its changes
+    /// count.
+    changes: Option<Changes<'a>>,
+    list: u16,
+    shares: Option<Vec<f64>>,
     stack: Vec<f64>,
     pen: Point,
     path: Path,
@@ -321,6 +413,14 @@ impl<'a> Machine<'a> {
                 }
                 11 => return Some(Flow::Continue),
                 14 => return Some(Flow::Stop),
+                15 => {
+                    self.list = self.stack.pop()? as u16;
+                    self.shares = None;
+                }
+                16 => {
+                    self.blend()?;
+                    continue;
+                }
                 1 | 3 | 18 | 23 => self.count_hints(),
                 19 | 20 => {
                     self.count_hints();
@@ -354,6 +454,27 @@ impl<'a> Machine<'a> {
             self.stack.clear();
         }
         Some(Flow::Continue)
+    }
+
+    /// Changes some numbers on the stack. After them, there are the changes for
+    /// each, and how many there are.
+    fn blend(&mut self) -> Option<()> {
+        let count = self.stack.pop()? as usize;
+        let shares = match self.shares.take() {
+            Some(shares) => shares,
+            None => self.changes?.shares(self.list)?.collect(),
+        };
+        let size = count.checked_mul(shares.len() + 1)?;
+        let first = self.stack.len().checked_sub(size)?;
+        for i in 0..count {
+            let changes = self.stack.get(first + count + i * shares.len()..)?;
+            let changes = changes.iter().zip(&shares);
+            let change: f64 = changes.map(|(change, share)| change * share).sum();
+            self.stack[first + i] += change;
+        }
+        self.stack.truncate(first + count);
+        self.shares = Some(shares);
+        Some(())
     }
 
     fn draw(&mut self, operator: u8, v: &[f64]) {

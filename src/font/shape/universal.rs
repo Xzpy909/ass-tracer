@@ -8,7 +8,7 @@ use super::syllables::{
     Pattern, Place, Places, Reader, Roles, State, divide, insert_circles, ranges, repeat, roles,
 };
 use super::table::{Buffer, JOINER, Layout, MARKED, SYLLABLE, bit};
-use super::{Font, Glyph, Options};
+use super::{Engine, Features, Font, Glyph, Options};
 use crate::unicode::{self, Joining, Mark, Syllabic, sides};
 
 roles! {
@@ -437,12 +437,10 @@ pub(super) fn replace(font: &Font, rules: &mut Layout, buffer: &mut Buffer, opti
         }
     }
     rules.stage(buffer, &[(MARKED, &[b"isol", b"init", b"medi", b"fina"])]);
-    rules.stage(
-        buffer,
-        &[
-            (JOINER, &[b"abvs", b"blws", b"haln", b"pres", b"psts"]),
-            (0, &[b"rlig", b"calt", b"rclt"]),
-            (0, options.last_features()),
-        ],
-    );
+    let presentation: [Features; 2] = [
+        (JOINER, &[b"abvs", b"blws", b"haln", b"pres", b"psts"]),
+        (0, &[b"rlig", b"calt", b"rclt"]),
+    ];
+    let last = options.last_features(Engine::Universal);
+    rules.stage(buffer, &[&presentation[..], &last].concat());
 }

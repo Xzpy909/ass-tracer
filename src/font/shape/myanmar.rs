@@ -8,7 +8,7 @@ use super::syllables::{
     reverse_left_vowels, roles,
 };
 use super::table::{Buffer, JOINER, Layout, SYLLABLE};
-use super::{Font, Options};
+use super::{Engine, Features, Font, Options};
 use crate::unicode::{self, Syllabic, sides};
 
 roles! {
@@ -187,12 +187,10 @@ pub(super) fn replace(font: &Font, rules: &mut Layout, buffer: &mut Buffer, opti
     for feature in [b"rphf", b"pref", b"blwf", b"pstf"] {
         rules.stage(buffer, &[(SYLLABLE | JOINER, &[feature])]);
     }
-    rules.stage(
-        buffer,
-        &[
-            (JOINER, &[b"pres", b"abvs", b"blws", b"psts"]),
-            (0, &[b"rlig", b"calt", b"rclt"]),
-            (0, options.last_features()),
-        ],
-    );
+    let presentation: [Features; 2] = [
+        (JOINER, &[b"pres", b"abvs", b"blws", b"psts"]),
+        (0, &[b"rlig", b"calt", b"rclt"]),
+    ];
+    let last = options.last_features(Engine::Myanmar);
+    rules.stage(buffer, &[&presentation[..], &last].concat());
 }

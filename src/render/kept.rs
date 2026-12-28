@@ -20,9 +20,6 @@ use crate::raster::{Area, Mask};
 use crate::script::{BorderStyle, Event, Script};
 use crate::tags::{KaraokeKind, Paint};
 
-/// How much a font has to be lighter than wanted to be made bolder.
-const WEIGHT_TOLERANCE: u16 = 150;
-
 /// The standard deviation of `\blur1` in pixels: 2 / sqrt(ln(256)).
 const BLUR_SCALE: f64 = 0.849_321_800_288_019;
 
@@ -788,7 +785,7 @@ impl Builder<'_> {
         };
         for g in shape.glyphs.clone() {
             let glyph = &self.shaped.glyphs[g];
-            if let Some(id) = glyph.id.filter(|_| glyph.edges.is_some()) {
+            if let Some(id) = glyph.id.filter(|_| glyph.is_visible) {
                 add(
                     Shape::Glyph(id),
                     self.arrangement.offsets[g],
@@ -816,26 +813,20 @@ impl Builder<'_> {
             1.0
         };
         let font = font.map(|index| (index, Arc::clone(self.fonts.get(index))));
-        let mut bolder = Point::default();
-        let mut slanted = false;
-        if let Some((_, font)) = &font {
-            slanted = look.italic && !font.italic;
-            if look.weight > font.weight.saturating_add(WEIGHT_TOLERANCE) {
-                let by = font.units_per_em / 128.0;
-                bolder = Point {
-                    x: by * size.x * aspect,
-                    y: by * -size.y,
-                };
-            }
-        }
+        let (slant, bolder) = font.as_ref().map_or((0.0, 0.0), |(_, font)| {
+            (font.slant(look.italic), font.bolder(look.weight) / 2.0)
+        });
         Manner {
             font,
             scale: Point {
                 x: size.x * aspect,
                 y: size.y,
             },
-            slanted,
-            bolder,
+            slant,
+            bolder: Point {
+                x: bolder * size.x * aspect,
+                y: bolder * -size.y,
+            },
             border: if is_boxed { Point::default() } else { border },
             local,
         }
@@ -874,11 +865,11 @@ impl Builder<'_> {
                 let (at, local) = state.locate(self, start, letter.ascent);
                 let slab = Slab {
                     min: Point {
-                        x: 0.0,
+                        x: letter.line.0 * aspect,
                         y: -(position + thickness / 2.0) * size.y,
                     },
                     max: Point {
-                        x: letter.line * aspect,
+                        x: letter.line.1 * aspect,
                         y: -(position - thickness / 2.0) * size.y,
                     },
                     at,

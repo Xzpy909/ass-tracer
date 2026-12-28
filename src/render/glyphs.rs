@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use super::event::Drawing;
 use super::project::{Local, Projection};
 use crate::drawing::Point;
-use crate::font::{Font, Outline, SLANT};
+use crate::font::{Font, Outline};
 use crate::path::{Bounds, Path, Polygons, offset};
 use crate::raster::{Area, Canvas, Mask, Turns};
 
@@ -37,8 +37,8 @@ pub(super) struct Manner {
     /// Pixels per unit of the font or drawing. Fonts have y upwards, so there
     /// it is below zero.
     pub(super) scale: Point,
-    /// Whether to lean the letters over because the font is upright.
-    pub(super) slanted: bool,
+    /// The slope of the letters if an upright font has to look italic.
+    pub(super) slant: f64,
     /// By how much letters grow to every side to look bolder.
     pub(super) bolder: Point,
     pub(super) border: Point,
@@ -112,7 +112,7 @@ impl Manner {
     pub(super) fn key(&self) -> Vec<u64> {
         let font = self.font.as_ref().map_or(0, |(number, _)| number + 1);
         let mut key = Vec::with_capacity(18);
-        key.push((font as u64) << 1 | u64::from(self.slanted));
+        key.push((font as u64) << 1 | u64::from(self.slant != 0.0));
         for p in [self.scale, self.bolder, self.border] {
             key.extend(bits([p.x, p.y]));
         }
@@ -124,9 +124,8 @@ impl Manner {
 
     /// Brings a point to where the letter is upright, in pixels.
     fn upright(&self, p: Point) -> Point {
-        let slant = if self.slanted { SLANT } else { 0.0 };
         Point {
-            x: (p.x + p.y * slant) * self.scale.x + self.bolder.x,
+            x: (p.x + p.y * self.slant) * self.scale.x + self.bolder.x,
             y: p.y * self.scale.y - self.bolder.y,
         }
     }
@@ -188,12 +187,7 @@ impl Pen {
             Shape::Glyph(id) => {
                 let font = self.manner.font.as_ref();
                 let outline = font.map_or_else(Arc::<Outline>::default, |f| f.1.outline(*id));
-                let bounds = if self.manner.slanted {
-                    outline.slanted
-                } else {
-                    outline.bounds
-                };
-                action(&outline.path, bounds)
+                action(&outline.path, outline.bounds(self.manner.slant != 0.0))
             }
         }
     }

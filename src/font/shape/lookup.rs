@@ -103,7 +103,7 @@ impl Lookups {
             if kind == Some(extension) {
                 // It is somewhere else, because the offset is too large.
                 kind = u16_at(table, at + 2);
-                at += u32_at(table, at + 4).unwrap_or(0) as usize;
+                at = at.saturating_add(u32_at(table, at + 4).unwrap_or(0) as usize);
             }
             let Some((kind, subtable)) = kind.zip(table.get(at..)) else {
                 continue;

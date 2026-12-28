@@ -66,7 +66,7 @@ impl Font {
         let gap = self.units_per_em * GAP;
         let (glyphs, positions) = (&buffer.glyphs, &mut buffer.positions);
         let room = |id: u16| {
-            let bounds = self.outline(id).bounds;
+            let bounds = self.outline(id).bounds(false);
             bounds.map_or_else(Room::default, |bounds| Room {
                 left: bounds.min.x,
                 right: bounds.max.x,

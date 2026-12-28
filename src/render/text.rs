@@ -3,8 +3,8 @@
 use std::ops::Range;
 
 use super::direction::{Direction, scripts};
-use super::event::{Format, Program, Symbol};
-use crate::font::{FontSet, Options, Placed, Wanted};
+use super::event::{Format, Look, Program, Symbol};
+use crate::font::{Font, FontSet, Options, Placed, Wanted};
 use crate::unicode;
 
 /// The text of an event as glyphs. All measures are in font units, so sizes
@@ -24,8 +24,19 @@ pub(super) struct Shape {
     /// There is no font for drawings, and none at all if none was added.
     pub(super) font: Option<usize>,
     pub(super) glyphs: Range<usize>,
+    /// What it is measured by: its first glyph. If it is a part of another
+    /// character, it is the glyph that it would have on its own.
+    pub(super) extent: Extent,
     /// Whether it is drawn apart from the one before.
     pub(super) starts_run: bool,
+}
+
+/// The width of a glyph, and where its left and right edge are.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Extent {
+    pub(super) width: f64,
+    pub(super) left: f64,
+    pub(super) right: f64,
 }
 
 /// A glyph of a font.
@@ -37,8 +48,22 @@ pub(super) struct Glyph {
     /// How far it is drawn from where it would normally be, with y upwards.
     pub(super) x: f64,
     pub(super) y: f64,
-    /// Its left and right edge, if there is anything to see.
-    pub(super) edges: Option<(f64, f64)>,
+    pub(super) is_visible: bool,
+}
+
+impl Extent {
+    fn new(font: &Font, glyph: u16, look: &Look) -> Self {
+        let is_slanted = font.slant(look.italic) != 0.0;
+        let bounds = font.outline(glyph).bounds(is_slanted);
+        let (left, right) = bounds.map_or((0.0, 0.0), |bounds| {
+            (bounds.min.x, bounds.max.x + font.bolder(look.weight))
+        });
+        Self {
+            width: font.width(glyph),
+            left,
+            right,
+        }
+    }
 }
 
 /// Whether two formats need the same glyphs.
@@ -131,6 +156,7 @@ impl Shaped {
             .collect();
         let direction = Direction::new(&text, separate, program.whole_text);
         let scripts = scripts(&text);
+        let mut formats = formats.iter().peekable();
         let mut start = 0;
         for i in 0..text.len() {
             let next = i + 1;
@@ -147,6 +173,7 @@ impl Shaped {
             }
             let range = start..next;
             start = next;
+            while formats.next_if(|(_, end)| *end <= range.start).is_some() {}
             let Some(font) = letters[i].font.filter(|_| text[i] != '\n') else {
                 continue;
             };
@@ -180,15 +207,12 @@ impl Shaped {
                 let first = self.glyphs.len();
                 let add = |placed: &Placed| {
                     let id = placed.glyph;
-                    let outline = id.map(|id| font.outline(id));
                     self.glyphs.push(Glyph {
                         id,
                         advance: placed.advance,
                         x: placed.x,
                         y: placed.y,
-                        edges: outline
-                            .and_then(|outline| outline.bounds)
-                            .map(|bounds| (bounds.min.x, bounds.max.x)),
+                        is_visible: id.is_some_and(|id| font.outline(id).bounds(false).is_some()),
                     });
                 };
                 // Inside of a character, everything goes from left to right.
@@ -198,6 +222,19 @@ impl Shaped {
                     group.iter().for_each(add);
                 }
                 letter.glyphs = first..self.glyphs.len();
+            }
+            let Some((format, _)) = formats.peek() else {
+                continue;
+            };
+            for (letter, c) in letters[range.clone()].iter_mut().zip(&text[range]) {
+                let glyph = if letter.glyphs.is_empty() {
+                    font.glyph(*c)
+                } else {
+                    self.glyphs[letter.glyphs.start].id
+                };
+                if let Some(glyph) = glyph {
+                    letter.extent = Extent::new(font, glyph, &format.look);
+                }
             }
         }
         self.direction = direction;

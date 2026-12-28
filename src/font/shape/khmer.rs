@@ -3,11 +3,11 @@
 
 use std::ops::Range;
 
-use super::Font;
 use super::syllables::{
     Pattern, Place, Places, Reader, Roles, State, divide, insert_circles, ranges, repeat, roles,
 };
 use super::table::{Buffer, JOINER, Layout, MARKED, NON_JOINER, SYLLABLE, bit};
+use super::{Engine, Features, Font, Options};
 use crate::unicode::{self, Syllabic, sides};
 
 roles! {
@@ -115,7 +115,7 @@ fn arrange(buffer: &mut Buffer, range: Range<usize>) {
     }
 }
 
-pub(super) fn replace(font: &Font, rules: &mut Layout, buffer: &mut Buffer) {
+pub(super) fn replace(font: &Font, rules: &mut Layout, buffer: &mut Buffer, options: Options) {
     const CAREFUL: u8 = JOINER | NON_JOINER;
     for glyph in &mut buffer.glyphs {
         glyph.role = role(glyph.c);
@@ -137,12 +137,10 @@ pub(super) fn replace(font: &Font, rules: &mut Layout, buffer: &mut Buffer) {
             ),
         ],
     );
-    // In this script, all of these are required.
-    rules.stage(
-        buffer,
-        &[
-            (CAREFUL, &[b"pres", b"abvs", b"blws", b"psts"]),
-            (0, &[b"rlig", b"calt", b"rclt", b"clig"]),
-        ],
-    );
+    let presentation: [Features; 2] = [
+        (CAREFUL, &[b"pres", b"abvs", b"blws", b"psts"]),
+        (0, &[b"rlig", b"calt", b"rclt"]),
+    ];
+    let last = options.last_features(Engine::Khmer);
+    rules.stage(buffer, &[&presentation[..], &last].concat());
 }

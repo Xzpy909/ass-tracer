@@ -1,7 +1,7 @@
 //! Moving glyphs: kerning, marks, and letters that connect at an angle.
 
-use super::table::{Buffer, Filter, JOINER, Layout, class, coverage, part};
-use super::{Glyph, Kind, Options};
+use super::table::{Buffer, Filter, Layout, class, coverage, part};
+use super::{Feature, Glyph, Kind, Options};
 use crate::drawing::Point;
 use crate::font::reader::{i16_at, u16_at};
 use crate::font::search;
@@ -87,18 +87,10 @@ fn link_heights(positions: &mut [Position], letter: usize, neighbour: usize, by:
 }
 
 impl Layout<'_> {
-    /// Applies the rules that are on by default.
-    pub(super) fn position(&mut self, buffer: &mut Buffer, options: Options) {
+    /// Applies the rules for the same features as before.
+    pub(super) fn position(&mut self, buffer: &mut Buffer, options: Options, features: &[Feature]) {
         self.right_to_left = options.right_to_left;
-        let kerning: &[&[u8; 4]] = if options.kerning { &[b"kern"] } else { &[] };
-        self.stage(
-            buffer,
-            &[
-                (0, &[b"abvm", b"blwm", b"curs", b"dist"]),
-                (0, kerning),
-                (JOINER, &[b"mark", b"mkmk"]),
-            ],
-        );
+        self.apply_features(buffer, features);
     }
 
     /// Applies a rule. Returns where to go on.
@@ -121,7 +113,7 @@ impl Layout<'_> {
                     2 => 8 + index * size(values),
                     _ => return None,
                 };
-                shift(table, at, values, &mut buffer.positions[i])?;
+                self.shift(table, at, values, &mut buffer.positions[i])?;
                 Some(i + 1)
             }
             2 => {
@@ -151,13 +143,13 @@ impl Layout<'_> {
                     }
                     _ => return None,
                 };
-                shift(table, at, values[0], &mut buffer.positions[i])?;
-                shift(table, at + sizes[0], values[1], &mut buffer.positions[next])?;
+                self.shift(table, at, values[0], &mut buffer.positions[i])?;
+                self.shift(table, at + sizes[0], values[1], &mut buffer.positions[next])?;
                 // The second one can start another pair if it did not move.
                 Some(if values[1] == 0 { next } else { next + 1 })
             }
             3 => self.connect(table, filter, buffer, i, index),
-            4..=6 => attach(kind, table, filter, buffer, i, index),
+            4..=6 => self.attach(kind, table, filter, buffer, i, index),
             _ => None,
         }
     }
@@ -172,10 +164,10 @@ impl Layout<'_> {
         index: usize,
     ) -> Option<usize> {
         let records = part(table, 2)?;
-        let entry = anchor(table, 6 + 4 * index)?;
+        let entry = self.anchor(table, 6 + 4 * index)?;
         let last = buffer.previous(i, filter)?;
         let last_index = coverage(records, buffer.glyphs[last].id)?;
-        let exit = anchor(table, 6 + 4 * last_index + 2)?;
+        let exit = self.anchor(table, 6 + 4 * last_index + 2)?;
         let positions = &mut buffer.positions;
         if self.right_to_left {
             let by = exit.x + positions[last].x;
@@ -196,70 +188,106 @@ impl Layout<'_> {
         }
         Some(i + 1)
     }
-}
 
-/// Puts a mark on a letter, on a part of a ligature, or on another mark.
-fn attach(
-    kind: u16,
-    table: &[u8],
-    filter: Filter,
-    buffer: &mut Buffer,
-    i: usize,
-    index: usize,
-) -> Option<usize> {
-    let marks = part(table, 8)?;
-    let bases = part(table, 10)?;
-    let classes = usize::from(u16_at(table, 6)?);
-    let class = usize::from(u16_at(marks, 2 + 4 * index)?);
-    let mark_anchor = anchor(marks, 2 + 4 * index + 2)?;
-    if class >= classes {
-        return None;
-    }
-    let glyphs = &buffer.glyphs;
-    let covered = |i: usize| coverage(part(table, 4)?, glyphs[i].id);
-    let is_letter = |glyph: &Glyph| glyph.kind != Kind::Mark && !filter.passes(glyph.hidden, false);
-    let mark = &glyphs[i];
-    let base = match kind {
-        4 => (0..i).rev().find(|base| {
-            is_letter(&glyphs[*base]) && (is_first_part(glyphs, *base) || covered(*base).is_some())
-        })?,
-        5 => (0..i).rev().find(|base| is_letter(&glyphs[*base]))?,
-        _ => {
-            let other = buffer.previous(i, filter.for_marks())?;
-            // Marks on different letters of a ligature have nothing to do
-            // with each other, but a mark can be a ligature itself.
-            let glyph = &glyphs[other];
-            let is_ligature = |glyph: &Glyph| glyph.ligature != 0 && glyph.component == 0;
-            let fits = if glyph.ligature == mark.ligature {
-                glyph.ligature == 0 || glyph.component == mark.component
-            } else {
-                is_ligature(glyph) || is_ligature(mark)
-            };
-            if glyph.kind != Kind::Mark || !fits {
-                return None;
-            }
-            other
+    /// Puts a mark on a letter, on a part of a ligature, or on another mark.
+    fn attach(
+        &self,
+        kind: u16,
+        table: &[u8],
+        filter: Filter,
+        buffer: &mut Buffer,
+        i: usize,
+        index: usize,
+    ) -> Option<usize> {
+        let marks = part(table, 8)?;
+        let bases = part(table, 10)?;
+        let classes = usize::from(u16_at(table, 6)?);
+        let class = usize::from(u16_at(marks, 2 + 4 * index)?);
+        let mark_anchor = self.anchor(marks, 2 + 4 * index + 2)?;
+        if class >= classes {
+            return None;
         }
-    };
-    let base_index = covered(base)?;
-    let base_anchor = if kind == 5 {
-        let ligature = part(bases, 2 + 2 * base_index)?;
-        let count = usize::from(u16_at(ligature, 0)?);
-        let is_on_part = mark.ligature != 0 && mark.ligature == glyphs[base].ligature;
-        let component = match mark.component {
-            component if is_on_part && component > 0 => component.min(count),
-            _ => count,
+        let glyphs = &buffer.glyphs;
+        let covered = |i: usize| coverage(part(table, 4)?, glyphs[i].id);
+        let is_letter =
+            |glyph: &Glyph| glyph.kind != Kind::Mark && !filter.passes(glyph.hidden, false);
+        let mark = &glyphs[i];
+        let base = match kind {
+            4 => (0..i).rev().find(|base| {
+                is_letter(&glyphs[*base])
+                    && (is_first_part(glyphs, *base) || covered(*base).is_some())
+            })?,
+            5 => (0..i).rev().find(|base| is_letter(&glyphs[*base]))?,
+            _ => {
+                let other = buffer.previous(i, filter.for_marks())?;
+                // Marks on different letters of a ligature have nothing to do
+                // with each other, but a mark can be a ligature itself.
+                let glyph = &glyphs[other];
+                let is_ligature = |glyph: &Glyph| glyph.ligature != 0 && glyph.component == 0;
+                let fits = if glyph.ligature == mark.ligature {
+                    glyph.ligature == 0 || glyph.component == mark.component
+                } else {
+                    is_ligature(glyph) || is_ligature(mark)
+                };
+                if glyph.kind != Kind::Mark || !fits {
+                    return None;
+                }
+                other
+            }
         };
-        let row = component.checked_sub(1)?;
-        anchor(ligature, 2 + 2 * (row * classes + class))?
-    } else {
-        anchor(bases, 2 + 2 * (base_index * classes + class))?
-    };
-    let position = &mut buffer.positions[i];
-    position.link = Some(Link::Base(base));
-    position.x = base_anchor.x - mark_anchor.x;
-    position.y = base_anchor.y - mark_anchor.y;
-    Some(i + 1)
+        let base_index = covered(base)?;
+        let base_anchor = if kind == 5 {
+            let ligature = part(bases, 2 + 2 * base_index)?;
+            let count = usize::from(u16_at(ligature, 0)?);
+            let is_on_part = mark.ligature != 0 && mark.ligature == glyphs[base].ligature;
+            let component = match mark.component {
+                component if is_on_part && component > 0 => component.min(count),
+                _ => count,
+            };
+            let row = component.checked_sub(1)?;
+            self.anchor(ligature, 2 + 2 * (row * classes + class))?
+        } else {
+            self.anchor(bases, 2 + 2 * (base_index * classes + class))?
+        };
+        let position = &mut buffer.positions[i];
+        position.link = Some(Link::Base(base));
+        position.x = base_anchor.x - mark_anchor.x;
+        position.y = base_anchor.y - mark_anchor.y;
+        Some(i + 1)
+    }
+
+    /// The point that an offset leads to.
+    fn anchor(&self, table: &[u8], position: usize) -> Option<Point> {
+        let anchor = part(table, position)?;
+        let can_change = u16_at(anchor, 0)? == 3;
+        let value = |i: usize| {
+            let value = f64::from(i16_at(anchor, 2 + 2 * i)?);
+            let change = can_change.then(|| self.change(anchor, 6 + 2 * i));
+            Some(value + change.unwrap_or(0.0))
+        };
+        Some(Point {
+            x: value(0)?,
+            y: value(1)?,
+        })
+    }
+
+    /// Changes a position by the values at some place.
+    fn shift(&self, table: &[u8], at: usize, values: u16, position: &mut Position) -> Option<()> {
+        // After the values, there can be offsets to how much they change.
+        let place = |bit: u32| {
+            let is_there = values & 1 << bit != 0;
+            is_there.then(|| at + size(values & ((1 << bit) - 1)))
+        };
+        for (bit, value) in (0..).zip([&mut position.x, &mut position.y, &mut position.advance]) {
+            if let Some(at) = place(bit) {
+                *value += f64::from(i16_at(table, at)?);
+            }
+            if let Some(at) = place(bit + 4) {
+                *value += self.change(table, at);
+            }
+        }
+        Some(())
+    }
 }
 
 /// If rules made several glyphs of one, marks are on the first of them.
@@ -274,32 +302,7 @@ fn is_first_part(glyphs: &[Glyph], i: usize) -> bool {
     !glyph.is_multiplied || i == 0 || !is_next(&glyphs[i - 1])
 }
 
-/// The point that an offset leads to.
-fn anchor(table: &[u8], position: usize) -> Option<Point> {
-    let anchor = part(table, position)?;
-    Some(Point {
-        x: f64::from(i16_at(anchor, 2)?),
-        y: f64::from(i16_at(anchor, 4)?),
-    })
-}
-
 /// How many bytes there are for a set of values.
 fn size(values: u16) -> usize {
     2 * (values & 0xff).count_ones() as usize
-}
-
-/// Changes a position by the values at some place.
-fn shift(table: &[u8], mut at: usize, values: u16, position: &mut Position) -> Option<()> {
-    for bit in 0..3 {
-        if values & 1 << bit != 0 {
-            let value = f64::from(i16_at(table, at)?);
-            at += 2;
-            match bit {
-                0 => position.x += value,
-                1 => position.y += value,
-                _ => position.advance += value,
-            }
-        }
-    }
-    Some(())
 }

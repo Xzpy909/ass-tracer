@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::Font;
+use super::names::Called;
 
 /// The fonts that can be used, and the rules for choosing between them.
 #[derive(Debug, Default)]
@@ -56,9 +57,9 @@ impl FontSet {
         number
     }
 
-    /// The order in which to try the fonts. A smaller difference in weight
-    /// and slant is better. After those with the right name, the default
-    /// family is next, and then all of them compete.
+    /// The order in which to try the fonts: those of the family by how well
+    /// they fit, then those that have a similar name, then the default
+    /// family, and then all others.
     ///
     /// If none has a character, the first one is taken without it.
     pub(crate) fn order(&mut self, wanted: Wanted) -> Arc<[usize]> {
@@ -67,18 +68,16 @@ impl FontSet {
             let mut order: Vec<usize> = (0..self.fonts.len()).collect();
             order.sort_by_cached_key(|i| {
                 let font = &self.fonts[*i];
-                let group = if font.families.contains(name) {
-                    0
-                } else if font.full_names.contains(name) {
-                    1
-                } else if font.families.contains(&self.default) {
-                    2
-                } else {
-                    3
+                let difference = font.difference(wanted);
+                let rank = |name: &str| match font.names.meaning(name, font.is_postscript()) {
+                    Called::Family => Some((0, difference)),
+                    // Whoever names one font wants no other.
+                    Called::Exactly => Some((0, 0)),
+                    Called::Loosely => Some((1, difference)),
+                    Called::No => None,
                 };
-                let difference = font.weight.abs_diff(wanted.weight);
-                let slant = 100 * u16::from(font.italic != wanted.italic);
-                (group, difference.saturating_add(slant))
+                let other = || rank(&self.default).map(|(step, by)| (step + 2, by));
+                rank(name).or_else(other).unwrap_or((4, difference))
             });
             order.into()
         });
@@ -90,5 +89,25 @@ impl FontSet {
         let mut order = order.iter().copied();
         let first = order.clone().next();
         order.find(|i| self.fonts[*i].glyph(c).is_some()).or(first)
+    }
+}
+
+impl Font {
+    /// How badly it fits, in the units of the original renderer.
+    fn difference(&self, wanted: Wanted) -> u16 {
+        let slant = match (self.is_italic, wanted.italic) {
+            (false, true) => 1,
+            (true, false) => 4,
+            _ => 0,
+        };
+        // Making a font bolder does not help as much as a bold font.
+        let bolder = if self.bolder(wanted.weight) > 0.0 {
+            120
+        } else {
+            0
+        };
+        let weight = self.weight.saturating_add(bolder);
+        let difference = 73 * u32::from(weight.abs_diff(wanted.weight)) / 256;
+        slant + difference as u16
     }
 }

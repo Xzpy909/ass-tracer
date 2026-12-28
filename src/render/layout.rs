@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use super::event::{Format, Karaoke, Look, Moment, Program, Symbol};
 use super::scale::Scale;
-use super::text::{Shape, Shaped};
+use super::text::{Extent, Shape, Shaped};
 use crate::drawing::Point;
 use crate::font::{Font, FontSet};
 use crate::raster::Area;
@@ -37,16 +37,22 @@ pub(super) struct Letter {
     /// The start of the baseline.
     pub(super) x: f64,
     pub(super) y: f64,
+    /// How far the next letter is, and how far the glyphs alone reach.
     pub(super) advance: f64,
-    /// The length of a line below it. Extra space after it does not get any.
-    pub(super) line: f64,
+    own_advance: f64,
+    /// Where its first glyph is, from there.
+    first: f64,
+    /// The start and end of a line below it. Extra space after it does not
+    /// get any.
+    pub(super) line: (f64, f64),
     pub(super) ascent: f64,
     pub(super) descent: f64,
-    /// The left and right edge of the shape, from there.
+    /// The left and right edge of its first glyph.
     edges: (f64, f64),
     /// The character. Drawings use U+FFFC.
     c: char,
-    /// Space at the start or end of a line.
+    /// Nothing is drawn for parts of other letters, and for space at the start
+    /// or end of a line.
     pub(super) skip: bool,
     starts_run: bool,
 }
@@ -147,6 +153,7 @@ impl Arrangement {
                         Letter {
                             format: i,
                             advance: round((max.x - min.x) * size.x),
+                            own_advance: round((max.x - min.x) * size.x),
                             ascent: (max.y - min.y - baseline_offset) * size.y,
                             descent: baseline_offset * size.y,
                             edges: (min.x * size.x, max.x * size.x),
@@ -169,6 +176,9 @@ impl Arrangement {
         let [left, right, _] = program.margins.map(f64::from);
         let width = scale.right_edge(right) - scale.left_edge(left);
         let lines = wrap(&mut letters, width, program.wrap);
+        for (letter, shape) in letters.iter_mut().zip(&shaped.letters) {
+            letter.skip = shape.font.is_some() && shape.glyphs.is_empty();
+        }
         trim(&mut letters, &lines);
         let height = place_lines(&mut letters, &lines);
         let runs = find_runs(&letters, &program.karaoke);
@@ -184,20 +194,22 @@ impl Arrangement {
                 }
             }
         }
-        let banner = matches!(program.effect, Some(Effect::Banner { .. }));
         align(&mut letters, &lines, width, (program.alignment - 1) % 3);
-        let visible = |letters: &[Letter]| {
-            let visible = letters.iter().filter(|letter| !letter.skip);
-            let edges = visible.map(|letter| (letter.x, letter.x + letter.advance));
-            edges.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
-        };
-        let (mut x_min, mut x_max) = visible(&letters).unwrap_or_default();
-        if banner {
+        if matches!(program.effect, Some(Effect::Banner { .. })) {
             // It starts at its left edge, whatever the alignment.
-            letters.iter_mut().for_each(|letter| letter.x -= x_min);
-            (x_min, x_max) = (0.0, x_max - x_min);
+            let visible = letters.iter().filter(|letter| !letter.skip);
+            let start = visible.map(|letter| letter.x).reduce(f64::min);
+            let start = start.unwrap_or_default();
+            letters.iter_mut().for_each(|letter| letter.x -= start);
         }
-        slope(&mut letters, &lines, &order, formats);
+        let visible = letters.iter().filter(|letter| !letter.skip);
+        let edges = visible.map(|letter| {
+            let start = letter.x + letter.first;
+            (start, start + letter.advance)
+        });
+        let edges = edges.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+        let (x_min, x_max) = edges.unwrap_or_default();
+        slope(&mut letters, &mut offsets, &lines, &order, formats, shaped);
 
         let border = |letters: &[Letter], get: fn(&Look) -> f64, scale: f64| {
             let visible = letters.iter().filter(|letter| !letter.skip);
@@ -238,8 +250,6 @@ impl Arrangement {
     ) -> Place {
         let (min, max) = (self.min, self.max);
         let (column, row) = ((program.alignment - 1) % 3, (program.alignment - 1) / 3);
-        let banner = matches!(program.effect, Some(Effect::Banner { .. }));
-        let column = if banner { 0 } else { column };
         let anchor = Point {
             x: [min.x, f64::midpoint(min.x, max.x), max.x][usize::from(column)],
             y: [max.y, f64::midpoint(min.y, max.y), min.y][usize::from(row)],
@@ -347,7 +357,9 @@ impl Default for Letter {
             x: 0.0,
             y: 0.0,
             advance: 0.0,
-            line: 0.0,
+            own_advance: 0.0,
+            first: 0.0,
+            line: (0.0, 0.0),
             ascent: 0.0,
             descent: 0.0,
             edges: (0.0, 0.0),
@@ -377,34 +389,32 @@ fn character(
     let size = look.font_scale(font, scale);
     letter.ascent = round(font.ascent * size.y);
     letter.descent = round(font.descent * size.y);
-    let glyphs = &shaped.glyphs[shape.glyphs.clone()];
-    let mut edges: Option<(f64, f64)> = None;
-    for glyph in glyphs {
-        let x = letter.advance + round(glyph.x * size.x);
+    let mut line: Option<(f64, f64)> = None;
+    for glyph in &shaped.glyphs[shape.glyphs.clone()] {
+        let x = letter.own_advance + round(glyph.x * size.x);
         offsets.push(Point {
             x,
             y: round(-glyph.y * size.y),
         });
-        if let Some(id) = glyph.id {
-            letter.line = letter.line.max(x + round(font.width(id) * size.x));
+        let width = glyph.id.map_or(0.0, |id| font.width(id));
+        if width > 0.0 {
+            let end = x + round(width * size.x);
+            line = Some(line.map_or((x, end), |(a, b)| (a.min(x), b.max(end))));
         }
-        letter.advance += round(glyph.advance * size.x);
-        if let Some((left, right)) = glyph.edges {
-            let (left, right) = (x + round(left * size.x), x + round(right * size.x));
-            let (a, b) = edges.unwrap_or((left, right));
-            edges = Some((a.min(left), b.max(right)));
-        }
+        letter.own_advance += round(glyph.advance * size.x);
     }
+    letter.line = line.unwrap_or_default();
+    letter.first = offsets[shape.glyphs.clone()].first().map_or(0.0, |p| p.x);
+    let Extent { width, left, right } = shape.extent;
+    letter.edges = (round(left * size.x), round(right * size.x));
     let has_line = (look.underline && font.underline.is_some())
         || (look.strike_out && font.strike_out.is_some());
-    if has_line && letter.line > 0.0 {
-        let (left, right) = edges.unwrap_or_default();
-        edges = Some((left.min(0.0), right.max(letter.line)));
+    if has_line && width > 0.0 {
+        let (left, right) = letter.edges;
+        letter.edges = (left.min(0.0), right.max(round(width * size.x)));
     }
-    if !glyphs.is_empty() {
-        letter.advance += round(look.spacing * scale.x / scale.aspect * look.scale.x);
-    }
-    letter.edges = edges.unwrap_or_default();
+    let spacing = round(look.spacing * scale.x / scale.aspect * look.scale.x);
+    letter.advance = letter.own_advance + spacing;
     letter
 }
 
@@ -565,7 +575,14 @@ fn align(letters: &mut [Letter], lines: &[usize], width: f64, column: u8) {
 }
 
 /// Lets the baseline of each run rise or fall with its vertical slant.
-fn slope(letters: &mut [Letter], lines: &[usize], order: &[usize], formats: &[(Format, usize)]) {
+fn slope(
+    letters: &mut [Letter],
+    offsets: &mut [Point],
+    lines: &[usize],
+    order: &[usize],
+    formats: &[(Format, usize)],
+    shaped: &Shaped,
+) {
     if formats.iter().all(|(format, _)| format.look.shear.y == 0.0) {
         return;
     }
@@ -580,7 +597,11 @@ fn slope(letters: &mut [Letter], lines: &[usize], order: &[usize], formats: &[(F
             let look = &formats[letter.format].0.look;
             letter.y += down;
             if !letter.skip && look.scale.x > 0.0 {
-                down += look.shear.y * look.scale.y / look.scale.x * letter.advance;
+                let slope = look.shear.y * look.scale.y / look.scale.x;
+                for offset in &mut offsets[shaped.letters[order[place]].glyphs.clone()] {
+                    offset.y += slope * offset.x;
+                }
+                down += slope * letter.own_advance;
             }
         }
     }

@@ -4,8 +4,9 @@ use std::ops::Range;
 
 use super::gpos::Position;
 use super::lookup::{Lookup, Lookups, Subtable};
-use super::{Glyph, Hidden, Kind};
+use super::{Feature, Features, Glyph, Hidden, Kind};
 use crate::font::reader::{slice, u16_at, u32_at};
+use crate::font::variations::{self, Changes};
 use crate::font::{compare_range, search};
 
 /// Limits for broken or hostile fonts.
@@ -312,6 +313,10 @@ pub(super) struct Layout<'a> {
     pub(super) script: Option<[u8; 4]>,
     /// The features for it: their names and where they are.
     features: Vec<([u8; 4], &'a [u8])>,
+    /// The features that were applied, and how.
+    pub(super) used: Vec<Feature>,
+    /// How places change in a variable font.
+    changes: Option<Changes<'a>>,
     /// How long the text was before the current lookup.
     length: usize,
     steps: u32,
@@ -361,6 +366,7 @@ impl<'a> Layout<'a> {
         lookups: &'a Lookups,
         is_gpos: bool,
         script: [u8; 4],
+        place: &[f64],
     ) -> Self {
         let mut layout = Self {
             table,
@@ -369,12 +375,26 @@ impl<'a> Layout<'a> {
             right_to_left: false,
             script: None,
             features: Vec::new(),
+            used: Vec::new(),
+            changes: None,
             length: 0,
             steps: 0,
             random: 1,
         };
-        let _ = layout.find_features(script);
+        let _ = layout.find_features(script, place);
         layout
+    }
+
+    /// The same for places that change in a variable font.
+    pub(super) fn with_changes(self, changes: Option<Changes<'a>>) -> Self {
+        Self { changes, ..self }
+    }
+
+    /// By how much a number changes. A table says that, to which there is an
+    /// offset.
+    pub(super) fn change(&self, table: &[u8], position: usize) -> f64 {
+        let change = |changes: Changes| changes.of(part(table, position)?);
+        self.changes.and_then(change).unwrap_or(0.0)
     }
 
     /// Counts what is done, so that it ends at some point.
@@ -389,7 +409,7 @@ impl<'a> Layout<'a> {
         self.random
     }
 
-    fn find_features(&mut self, script: [u8; 4]) -> Option<()> {
+    fn find_features(&mut self, script: [u8; 4], place: &[f64]) -> Option<()> {
         let find = |table: &'a [u8], first: usize, count: usize, tag: [u8; 4]| {
             (0..count).find_map(|i| {
                 let record = slice(table, first + 6 * i, 6)?;
@@ -410,10 +430,14 @@ impl<'a> Layout<'a> {
             .and_then(|tag| find(table, 4, languages, tag))
             .or_else(|| part(table, 0))?;
         let all = part(self.table, 6)?;
+        // Some features are different in some forms of a variable font.
+        let others = variations::other_features(self.table, place).unwrap_or_default();
         let feature = |index: u16| {
             let record = 2 + 6 * usize::from(index);
             let tag = slice(all, record, 4)?.try_into().ok()?;
-            Some((tag, part(all, record + 4)?))
+            let other = others.iter().find(|(other, _)| *other == index);
+            let table = other.map_or_else(|| part(all, record + 4), |(_, table)| Some(*table))?;
+            Some((tag, table))
         };
         // One feature can be required, whatever its name is.
         if let Some(index) = u16_at(system, 2).filter(|index| *index != 0xffff)
@@ -446,17 +470,25 @@ impl<'a> Layout<'a> {
 
     /// Applies the rules of some features together, in the order in which the
     /// font has them. The features come with bits for how that is done.
-    pub(super) fn stage(&mut self, buffer: &mut Buffer, features: &[(u8, &[&[u8; 4]])]) {
-        let mut found: Vec<(u16, Scope)> = Vec::new();
+    pub(super) fn stage(&mut self, buffer: &mut Buffer, features: &[Features]) {
+        let start = self.used.len();
         for (flags, tags) in features {
-            for tag in *tags {
-                let is_marked = flags & MARKED != 0;
-                let scope = Scope {
-                    features: if is_marked { bit(tag) } else { ALWAYS },
-                    flags: *flags,
-                };
-                found.extend(self.lookups(tag).map(|lookup| (lookup, scope)));
-            }
+            self.used.extend(tags.iter().map(|tag| (*flags, **tag)));
+        }
+        let used = std::mem::take(&mut self.used);
+        self.apply_features(buffer, &used[start..]);
+        self.used = used;
+    }
+
+    pub(super) fn apply_features(&mut self, buffer: &mut Buffer, features: &[Feature]) {
+        let mut found: Vec<(u16, Scope)> = Vec::new();
+        for (flags, tag) in features {
+            let is_marked = flags & MARKED != 0;
+            let scope = Scope {
+                features: if is_marked { bit(tag) } else { ALWAYS },
+                flags: *flags,
+            };
+            found.extend(self.lookups(tag).map(|lookup| (lookup, scope)));
         }
         found.sort_by_key(|(index, _)| *index);
         // The same rules can be used by several features.

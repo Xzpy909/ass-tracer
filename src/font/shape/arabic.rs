@@ -2,7 +2,7 @@
 
 use super::gsub::join;
 use super::table::{Buffer, JOINER, Layout, MARKED, bit};
-use super::{Font, Glyph, Hidden, Kind, Options};
+use super::{Engine, Font, Glyph, Hidden, Kind, Options};
 use crate::unicode::{self, Joining};
 
 /// The shapes of letters, in the order in which they are applied. The ones
@@ -164,8 +164,8 @@ pub(super) fn replace(font: &Font, rules: &mut Layout, buffer: &mut Buffer, opti
         last.clear();
     }
     last.extend([b"rclt", b"mset"]);
-    last.extend(options.last_features());
-    rules.stage(buffer, &[(JOINER, &last)]);
+    let features = options.last_features(Engine::Arabic);
+    rules.stage(buffer, &[&[(JOINER, &last[..])], &features[..]].concat());
 }
 
 /// Old fonts do not have rules, but characters for all shapes and ligatures.
@@ -227,7 +227,10 @@ fn use_ligatures(
             && let Some(id) = font.glyph(c)
         {
             join(buffer, i, &places[1..], id);
-            buffer.glyphs[i].c = c;
+            // Marks have to stay marks to find their places.
+            if !are_marks {
+                buffer.glyphs[i].c = c;
+            }
         }
         i += 1;
     }

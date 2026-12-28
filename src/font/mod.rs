@@ -4,10 +4,13 @@
 //! or broken gives `None` or an empty glyph.
 
 mod cff;
+mod cmap;
 mod glyf;
+mod names;
 mod reader;
 mod set;
 mod shape;
+mod variations;
 
 use std::cmp::Ordering;
 use std::ops::RangeInclusive;
@@ -16,21 +19,25 @@ use std::sync::{Arc, OnceLock};
 use crate::drawing::Point;
 use crate::path::{Bounds, Path};
 use cff::Cff;
+use cmap::Cmap;
+use names::Names;
 use reader::{i16_at, slice, u16_at, u32_at};
 pub(crate) use set::{FontSet, Wanted};
 use shape::Lookups;
 pub(crate) use shape::{Options, Placed};
-
-/// Limits for broken or hostile fonts.
-const MAX_NAMES: u16 = 4096;
-const MAX_NAME_LENGTH: usize = 1024;
+use variations::{Changes, Form};
 
 /// The height in pixels at which the original renderer loads fonts. It rounds
 /// the widths of letters to whole pixels at that size.
 const LOADED_HEIGHT: f64 = 256.0;
 
-/// The slope that stands in for a missing italic font.
-pub(crate) const SLANT: f64 = 0.2125;
+/// The slope that stands in for a missing italic font, for the two kinds of
+/// outlines.
+const SLANT: f64 = 0x5700 as f64 / 65536.0;
+const POSTSCRIPT_SLANT: f64 = 0x2d24 as f64 / 65536.0;
+
+/// How much a font has to be lighter than wanted to be made bolder.
+const WEIGHT_TOLERANCE: u16 = 150;
 
 /// How many outlines are kept together.
 const CHUNK: usize = 64;
@@ -39,9 +46,18 @@ const CHUNK: usize = 64;
 #[derive(Debug, Default)]
 pub(crate) struct Outline {
     pub(crate) path: Path,
-    pub(crate) bounds: Option<Bounds>,
-    /// The same if it is slanted by [`SLANT`].
-    pub(crate) slanted: Option<Bounds>,
+    /// The rectangle around it, and the same if it is slanted.
+    bounds: [Option<Bounds>; 2],
+    /// How much wider this makes the glyph.
+    wider: f64,
+}
+
+impl Outline {
+    /// The rectangle around it, if there is anything to see. It can be slanted
+    /// to stand in for an italic font.
+    pub(crate) fn bounds(&self, is_slanted: bool) -> Option<Bounds> {
+        self.bounds[usize::from(is_slanted)]
+    }
 }
 
 /// Outlines that were read before, by glyph.
@@ -52,11 +68,14 @@ type Chunk = [OnceLock<Arc<Outline>>; CHUNK];
 pub(crate) struct Font {
     data: Arc<[u8]>,
     tables: Vec<([u8; 4], usize, usize)>,
-    /// Family names, then full names and the PostScript name, in lowercase.
-    families: Vec<String>,
-    full_names: Vec<String>,
-    pub(crate) weight: u16,
-    pub(crate) italic: bool,
+    /// Which form of a variable font it is. Other fonts have nothing here.
+    place: Vec<f64>,
+    /// How much the changes of numbers count there, for each [`Store`].
+    shares: [OnceLock<Vec<f64>>; 3],
+    names: Names,
+    weight: u16,
+    is_bold: bool,
+    is_italic: bool,
     pub(crate) units_per_em: f64,
     /// Height above and below the baseline, both normally positive.
     pub(crate) ascent: f64,
@@ -67,7 +86,7 @@ pub(crate) struct Font {
     glyph_count: u16,
     advance_count: usize,
     long_offsets: bool,
-    cmap: Option<(usize, bool)>,
+    cmap: Option<Cmap>,
     cff: Option<Cff>,
     outlines: Vec<OnceLock<Box<Chunk>>>,
     /// The rules of `GSUB` and `GPOS`.
@@ -75,17 +94,30 @@ pub(crate) struct Font {
 }
 
 impl Font {
-    /// Reads all typefaces of a file, which can be a collection.
+    /// Reads all typefaces of a file, which can be a collection. Variable fonts
+    /// have several forms.
     pub(crate) fn load(data: &[u8]) -> Vec<Self> {
         let data: Arc<[u8]> = data.into();
+        let mut starts = vec![0];
         if data.starts_with(b"ttcf") {
             let count = u32_at(&data, 8).unwrap_or(0).min(256) as usize;
-            (0..count)
-                .filter_map(|i| Self::parse(&data, u32_at(&data, 12 + 4 * i)? as usize))
-                .collect()
-        } else {
-            Self::parse(&data, 0).into_iter().collect()
+            let offsets = (0..count).filter_map(|i| u32_at(&data, 12 + 4 * i));
+            starts = offsets.map(|offset| offset as usize).collect();
         }
+        let mut fonts = Vec::new();
+        for start in starts {
+            let Some(font) = Self::parse(&data, start) else {
+                continue;
+            };
+            let Some(fvar) = font.table(b"fvar") else {
+                fonts.push(font);
+                continue;
+            };
+            let forms = variations::forms(fvar, font.table(b"avar").unwrap_or_default());
+            let form = |form: &Form| Self::parse(&data, start)?.into_form(form);
+            fonts.extend(forms.iter().filter_map(form));
+        }
+        fonts
     }
 
     fn parse(data: &Arc<[u8]>, start: usize) -> Option<Self> {
@@ -105,10 +137,12 @@ impl Font {
         let mut font = Self {
             data: Arc::clone(data),
             tables,
-            families: Vec::new(),
-            full_names: Vec::new(),
+            place: Vec::new(),
+            shares: Default::default(),
+            names: Names::default(),
             weight: 400,
-            italic: false,
+            is_bold: false,
+            is_italic: false,
             units_per_em: 1000.0,
             ascent: 0.0,
             descent: 0.0,
@@ -123,12 +157,37 @@ impl Font {
             lookups: Default::default(),
         };
         font.read_measures()?;
-        font.read_names();
-        font.cmap = font.find_cmap();
-        font.cff = font.table(b"CFF ").and_then(Cff::parse);
+        font.names = font.table(b"name").map(Names::read).unwrap_or_default();
+        let charset = font.table(b"OS/2").and_then(|os2| slice(os2, 62, 1));
+        let charset = charset.map_or(0, |bytes| bytes[0]);
+        font.cmap = font
+            .table(b"cmap")
+            .and_then(|table| Cmap::find(table, charset));
+        let cff = font.table(b"CFF2").and_then(Cff::parse_second);
+        font.cff = cff.or_else(|| font.table(b"CFF ").and_then(Cff::parse));
         let chunks = usize::from(font.glyph_count).div_ceil(CHUNK);
         font.outlines.resize_with(chunks, OnceLock::new);
         Some(font)
+    }
+
+    /// Turns a variable font into one of its forms.
+    fn into_form(mut self, form: &Form) -> Option<Self> {
+        let is_usual = form.place.iter().all(|place| *place == 0.0);
+        if !is_usual {
+            self.place.clone_from(&form.place);
+            self.read_measures()?;
+            if let Some(weight) = form.weight {
+                self.weight = weight;
+                self.is_bold = weight >= 700;
+            }
+            self.is_italic = form.is_italic.unwrap_or(self.is_italic);
+        }
+        let mut names = std::mem::take(&mut self.names);
+        if let Some(table) = self.table(b"name") {
+            names.add_form(table, form.style, form.postscript, is_usual);
+        }
+        self.names = names;
+        Some(self)
     }
 
     /// The bytes of a table. A table that is cut off is still used.
@@ -145,32 +204,46 @@ impl Font {
         let mac_style = u16_at(head, 44)?;
         let long_offsets = u16_at(head, 50) == Some(1);
         let glyph_count = u16_at(self.table(b"maxp")?, 4)?;
+        // In variable fonts, this can change like everything else.
+        let mvar = self.table(b"MVAR").filter(|_| !self.place.is_empty());
+        let measure = |table: &[u8], offset: usize, tag: &[u8; 4]| {
+            let change = mvar.and_then(|mvar| {
+                let change = variations::measure_change(mvar, *tag, &self.place)?;
+                Some(change.round() as i16)
+            });
+            Some(i16_at(table, offset)?.saturating_add(change.unwrap_or(0)))
+        };
+        let both = |a: Option<i16>, b: Option<i16>| Some((a?, b?.saturating_neg()));
         let hhea = self.table(b"hhea")?;
-        let mut heights = (i16_at(hhea, 4)?, i16_at(hhea, 6)?.saturating_neg());
+        let mut heights = both(measure(hhea, 4, b"hasc"), measure(hhea, 6, b"hdsc"))?;
         let advance_count = usize::from(u16_at(hhea, 34)?);
-        let mut weight = if mac_style & 1 != 0 { 700 } else { 400 };
-        let mut italic = mac_style & 2 != 0;
+        let (mut is_bold, mut is_italic) = (mac_style & 1 != 0, mac_style & 2 != 0);
+        let mut weight = 0;
         let mut strike_out = None;
         let sum = |(a, b): (i16, i16)| i32::from(a) + i32::from(b);
         if let Some(os2) = self.table(b"OS/2") {
-            if let Some(value) = u16_at(os2, 4).filter(|v| *v > 0) {
-                // Some old fonts count from 1 to 9.
-                weight = if value < 10 { value * 100 } else { value };
-            }
-            italic |= u16_at(os2, 62).unwrap_or(0) & 1 != 0;
-            strike_out = i16_at(os2, 26)
-                .zip(i16_at(os2, 28))
+            // Some old fonts count from 1 to 9.
+            weight = match u16_at(os2, 4).unwrap_or(0) {
+                4 => 350,
+                5 => 400,
+                value @ 1..=9 => value * 100,
+                value => value,
+            };
+            let style = u16_at(os2, 62).unwrap_or(0);
+            (is_bold, is_italic) = (style & 1 << 5 != 0, style & 1 != 0);
+            strike_out = measure(os2, 26, b"strs")
+                .zip(measure(os2, 28, b"stro"))
                 .filter(|(size, position)| *size > 0 && *position >= 0)
                 .map(|(size, position)| (f64::from(position), f64::from(size)));
             // Subtitle sizes are based on the measures that Windows uses.
-            let windows = i16_at(os2, 74).zip(i16_at(os2, 76));
-            let typographic = i16_at(os2, 68).zip(i16_at(os2, 70));
+            let windows = measure(os2, 74, b"hcla").zip(measure(os2, 76, b"hcld"));
+            let typographic = both(measure(os2, 68, b"hasc"), measure(os2, 70, b"hdsc"));
             if let Some(windows) = windows.filter(|v| sum(*v) != 0) {
                 heights = windows;
             } else if sum(heights) == 0
-                && let Some((ascent, descent)) = typographic
+                && let Some(typographic) = typographic
             {
-                heights = (ascent, descent.saturating_neg());
+                heights = typographic;
             }
         }
         if sum(heights) <= 0 {
@@ -180,15 +253,20 @@ impl Font {
             return None;
         }
         let underline = self.table(b"post").and_then(|post| {
-            let (position, size) = (i16_at(post, 8)?, i16_at(post, 10)?);
+            let (position, size) = (measure(post, 8, b"undo")?, measure(post, 10, b"unds")?);
             (position <= 0 && size > 0).then(|| (f64::from(position), f64::from(size)))
         });
         self.units_per_em = units;
         self.long_offsets = long_offsets;
         self.glyph_count = glyph_count;
         self.advance_count = advance_count;
-        self.weight = weight;
-        self.italic = italic;
+        self.weight = match weight {
+            0 if is_bold => 700,
+            0 => 400,
+            weight => weight,
+        };
+        self.is_bold = is_bold;
+        self.is_italic = is_italic;
         self.strike_out = strike_out;
         self.underline = underline;
         self.ascent = f64::from(heights.0);
@@ -196,89 +274,15 @@ impl Font {
         Some(())
     }
 
-    fn read_names(&mut self) {
-        let Some(table) = self.table(b"name") else {
-            return;
-        };
-        let count = usize::from(u16_at(table, 2).unwrap_or(0).min(MAX_NAMES));
-        let storage = usize::from(u16_at(table, 4).unwrap_or(0));
-        let (mut families, mut full_names) = (Vec::new(), Vec::new());
-        for i in 0..count {
-            let Some(record) = slice(table, 6 + 12 * i, 12) else {
-                break;
-            };
-            let field = |i: usize| usize::from(u16_at(record, 2 * i).unwrap_or(0));
-            let names = match field(3) {
-                1 | 16 => &mut families,
-                4 | 6 => &mut full_names,
-                _ => continue,
-            };
-            let length = field(4).min(MAX_NAME_LENGTH);
-            let Some(bytes) = slice(table, storage + field(5), length) else {
-                continue;
-            };
-            let name = if field(0) == 1 {
-                // Old Macintosh text, of which only ASCII is certain.
-                String::from_utf8(bytes.to_vec())
-                    .ok()
-                    .filter(|s| s.is_ascii())
-            } else {
-                let units = bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|b| u16::from_be_bytes([b[0], b[1]]));
-                char::decode_utf16(units).collect::<Result<_, _>>().ok()
-            };
-            if let Some(name) = name {
-                let name = name.to_lowercase();
-                if !names.contains(&name) {
-                    names.push(name);
-                }
-            }
-        }
-        self.families = families;
-        self.full_names = full_names;
-    }
-
-    /// Chooses the best table that maps characters to glyphs. The flag says
-    /// that it is for symbols, which sit in a private range.
-    fn find_cmap(&self) -> Option<(usize, bool)> {
-        let table = self.table(b"cmap")?;
-        let count = usize::from(u16_at(table, 2)?);
-        let mut best: Option<(u8, usize, bool)> = None;
-        for i in 0..count {
-            let Some(record) = slice(table, 4 + 8 * i, 8) else {
-                break;
-            };
-            let platform = (u16_at(record, 0)?, u16_at(record, 2)?);
-            let offset = u32_at(record, 4)? as usize;
-            let format = u16_at(table, offset);
-            let score = match (platform, format) {
-                ((3, 10) | (0, _), Some(12)) => 5,
-                ((3, 1), Some(4)) => 4,
-                ((0, _), Some(4 | 6)) => 3,
-                ((3, 0), Some(4)) => 2,
-                ((1, 0), Some(0 | 6)) => 1,
-                _ => continue,
-            };
-            if best.is_none_or(|(other, ..)| score > other) {
-                best = Some((score, offset, platform == (3, 0)));
-            }
-        }
-        best.map(|(_, offset, symbol)| (offset, symbol))
-    }
-
     /// The glyph for a character, or `None` if the font does not have it.
     pub(crate) fn glyph(&self, c: char) -> Option<u16> {
-        let (offset, symbol) = self.cmap?;
-        let table = self.table(b"cmap")?.get(offset..)?;
-        let code = u32::from(c);
-        let glyph = lookup(table, code).filter(|glyph| *glyph != 0);
-        if symbol && glyph.is_none() && code < 0x100 {
-            return lookup(table, 0xf000 + code).filter(|glyph| *glyph != 0);
-        }
-        glyph
+        let glyph = self.cmap?.glyph(self.table(b"cmap")?, c);
+        glyph.filter(|glyph| *glyph < self.glyph_count)
+    }
+
+    /// The glyph for a character in the variant that a second one chooses.
+    fn variant(&self, c: char, selector: char) -> Option<u16> {
+        self.cmap?.variant(self.table(b"cmap")?, c, selector)
     }
 
     /// How wide a glyph is.
@@ -287,13 +291,66 @@ impl Font {
         let table = self.table(b"hmtx");
         // Some old fonts have marks with a width below zero.
         let width = table.and_then(|table| i16_at(table, 4 * index));
-        f64::from(width.unwrap_or(0))
+        let width = f64::from(width.unwrap_or(0));
+        if self.place.is_empty() {
+            return width;
+        }
+        // The change can be found faster than with the outline.
+        let change = self.changes(Store::Widths).and_then(|changes| {
+            let table = self.table(b"HVAR")?;
+            variations::width_change(table, glyph, changes)
+        });
+        width + change.unwrap_or_else(|| self.outline(glyph).wider).round()
+    }
+
+    /// How numbers change in this form of a variable font.
+    fn changes(&self, store: Store) -> Option<Changes<'_>> {
+        let table = match store {
+            Store::Widths => {
+                let table = self.table(b"HVAR")?;
+                table.get(u32_at(table, 4)? as usize..)?
+            }
+            Store::Places => {
+                let table = self.table(b"GDEF")?;
+                let has_changes = u32_at(table, 0)? >= 0x0001_0003;
+                let offset = u32_at(table, 14).filter(|_| has_changes)?;
+                table.get(offset as usize..).filter(|_| offset != 0)?
+            }
+            Store::Shapes => self.cff.as_ref()?.changes(self.table(b"CFF2")?)?,
+        };
+        let shares = || variations::shares(table, &self.place).unwrap_or_default();
+        let shares = self.shares[store as usize].get_or_init(shares);
+        Some(Changes::new(table, shares))
     }
 
     /// How far the next glyph is from this one.
     pub(crate) fn advance(&self, glyph: u16) -> f64 {
         let pixels = LOADED_HEIGHT / (self.ascent + self.descent);
         (self.width(glyph) * pixels).round() / pixels
+    }
+
+    /// Whether the outlines are of the kind that comes from PostScript.
+    fn is_postscript(&self) -> bool {
+        self.cff.as_ref().is_some_and(|cff| !cff.is_second())
+    }
+
+    /// The slope of the letters if this stands in for an italic font.
+    pub(crate) fn slant(&self, italic: bool) -> f64 {
+        if self.is_italic || !italic {
+            0.0
+        } else if self.is_postscript() {
+            POSTSCRIPT_SLANT
+        } else {
+            SLANT
+        }
+    }
+
+    /// By how much strokes grow if this stands in for a bold font.
+    pub(crate) fn bolder(&self, weight: u16) -> f64 {
+        if self.is_bold || weight <= self.weight.saturating_add(WEIGHT_TOLERANCE) {
+            return 0.0;
+        }
+        self.units_per_em / 64.0
     }
 
     /// The shape of a glyph, which is only read once.
@@ -304,85 +361,45 @@ impl Font {
         };
         let chunk = chunk.get_or_init(|| Box::new([const { OnceLock::new() }; CHUNK]));
         let outline = chunk[index % CHUNK].get_or_init(|| {
-            let path = self.path(glyph);
+            let (path, wider) = self.path(glyph);
+            let slope = self.slant(true);
             let slant = |p: Point| Point {
-                x: p.x + p.y * SLANT,
+                x: p.x + p.y * slope,
                 y: p.y,
             };
             let slanted = Path {
                 segments: path.segments.iter().map(|s| s.map(slant)).collect(),
             };
             Arc::new(Outline {
-                bounds: path.bounds(),
-                slanted: slanted.bounds(),
+                bounds: [path.bounds(), slanted.bounds()],
                 path,
+                wider,
             })
         });
         Arc::clone(outline)
     }
 
-    fn path(&self, glyph: u16) -> Path {
+    /// Reads the outline of a glyph, and says how much wider that makes it.
+    fn path(&self, glyph: u16) -> (Path, f64) {
         if glyph >= self.glyph_count {
-            return Path::default();
+            return Default::default();
         }
-        match &self.cff {
-            Some(cff) => self
-                .table(b"CFF ")
-                .and_then(|table| cff.outline(table, glyph)),
-            None => self.glyf_outline(glyph),
-        }
-        .unwrap_or_default()
+        let Some(cff) = &self.cff else {
+            return self.glyf_outline(glyph).unwrap_or_default();
+        };
+        let table = self.table(if cff.is_second() { b"CFF2" } else { b"CFF " });
+        let path = table.and_then(|table| cff.outline(table, glyph, self.changes(Store::Shapes)));
+        (path.unwrap_or_default(), 0.0)
     }
 }
 
-fn lookup(table: &[u8], code: u32) -> Option<u16> {
-    let small = u16::try_from(code).ok();
-    match u16_at(table, 0)? {
-        0 => slice(table, 6 + code as usize, 1)
-            .filter(|_| code < 256)
-            .map(|b| u16::from(b[0])),
-        4 => {
-            let code = small?;
-            let segments = usize::from(u16_at(table, 6)? / 2);
-            let ends = 14;
-            let starts = ends + 2 * segments + 2;
-            let deltas = starts + 2 * segments;
-            let offsets = deltas + 2 * segments;
-            let i = search(segments, |i| {
-                let range = u16_at(table, starts + 2 * i)?..=u16_at(table, ends + 2 * i)?;
-                Some(compare_range(&range, &code))
-            })?;
-            let from_start = code - u16_at(table, starts + 2 * i)?;
-            let delta = u16_at(table, deltas + 2 * i)?;
-            let position = offsets + 2 * i;
-            let offset = u16_at(table, position)?;
-            if offset == 0 {
-                return Some(code.wrapping_add(delta));
-            }
-            let glyph = u16_at(
-                table,
-                position + usize::from(offset) + 2 * usize::from(from_start),
-            )?;
-            (glyph != 0).then(|| glyph.wrapping_add(delta))
-        }
-        6 => {
-            let index = small?.checked_sub(u16_at(table, 6)?)?;
-            (index < u16_at(table, 8)?)
-                .then(|| u16_at(table, 10 + 2 * usize::from(index)))
-                .flatten()
-        }
-        12 => {
-            let groups = u32_at(table, 12)? as usize;
-            let group = |i: usize| slice(table, 16 + 12 * i, 12);
-            let i = search(groups, |i| {
-                let range = u32_at(group(i)?, 0)?..=u32_at(group(i)?, 4)?;
-                Some(compare_range(&range, &code))
-            })?;
-            let index = code - u32_at(group(i)?, 0)?;
-            u16::try_from(u32_at(group(i)?, 8)?.checked_add(index)?).ok()
-        }
-        _ => None,
-    }
+/// What has lists of changes.
+#[derive(Clone, Copy)]
+enum Store {
+    Widths,
+    /// Where glyphs go.
+    Places,
+    Shapes,
 }
 
 /// Finds an entry of a table that is in order. The function says how an entry
