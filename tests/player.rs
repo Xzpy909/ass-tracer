@@ -367,3 +367,33 @@ fn too_much_work() {
     let some = end(Some(Duration::from_micros(100)));
     assert!(some > Some(20) && some < all, "{some:?}");
 }
+
+#[test]
+fn too_much_for_one_picture() {
+    // Each event is quick, but there are a lot of them, all different.
+    let texts: Vec<String> = (0..200)
+        .map(|i| {
+            format!(
+                r"{{\pos({},{})\bord1\blur{}}}a",
+                i % 20 * 10,
+                i / 20 * 10,
+                2.0 + f64::from(i) / 50.0
+            )
+        })
+        .collect();
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let script = script("1,1,0,7,10,10,10", &texts);
+    let mut renderer = renderer();
+    renderer.set_limit(None);
+    let all = renderer.render(&script, 0);
+    let mut renderer = self::renderer();
+    renderer.set_limit(Some(Duration::from_micros(50)));
+    assert!(renderer.render(&script, 0) != all);
+    // The rest comes with the next pictures, and then nothing changes.
+    let mut count = 0;
+    while renderer.render_if_changed(&script, 0).is_some() {
+        count += 1;
+        assert!(count < 100);
+    }
+    assert!(count > 0 && renderer.render(&script, 0) == all, "{count}");
+}

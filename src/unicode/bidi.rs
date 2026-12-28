@@ -168,7 +168,11 @@ fn explicit(classes: &[BidiClass], resolved: &mut [BidiClass], levels: &mut [u8]
             }
             LRI | RLI | FSI => {
                 resolved[i] = forced.unwrap_or(class);
+                let is_lost = level >= MAX_DEPTH || lost_isolates > 0 || lost_embeddings > 0;
                 let right = match class {
+                    // Finding this out takes long, and it makes no difference
+                    // for those that are too deep.
+                    FSI if is_lost => false,
                     FSI => first_strong(until_closed(&classes[i + 1..])) == Some(1),
                     class => class == RLI,
                 };

@@ -25,6 +25,11 @@ pub(super) use lookup::Lookups;
 use syllables::{Place, Roles, Syllable};
 use table::{ALWAYS, Buffer, Gdef, JOINER, Layout, MARKED, NON_JOINER, RANDOM};
 
+/// About how many nanoseconds a piece of text takes, and each character,
+/// without the rules of the font.
+const TEXT: usize = 2000;
+const CHARACTER: usize = 1000;
+
 /// How to shape a piece of text.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Options {
@@ -289,19 +294,30 @@ impl Font {
     /// Chooses and places the glyphs for characters, in the order in which
     /// they are read. The text around them only matters for letters that
     /// connect.
+    ///
+    /// `left` is about how many nanoseconds it may take. It gets lower. If it
+    /// is not enough, rules are left out, and in the end everything.
     pub(crate) fn shape(
         &self,
         before: &[char],
         text: &[char],
         after: &[char],
         options: Options,
+        left: &mut usize,
     ) -> Vec<Placed> {
+        let effort = TEXT + CHARACTER * text.len();
+        if *left < effort {
+            *left = 0;
+            return Vec::new();
+        }
+        *left -= effort;
         let table = |tag| self.table(tag).unwrap_or_default();
         let [gsub, gpos] = &self.lookups;
         let (script, place) = (options.script, &self.place);
-        let mut rules = Layout::new(table(b"GSUB"), gsub, false, script, place, text.len());
+        let count = text.len();
+        let mut rules = Layout::new(table(b"GSUB"), gsub, false, script, place, count, *left);
         let changes = self.changes(Store::Places).filter(|_| !place.is_empty());
-        let mut places = Layout::new(table(b"GPOS"), gpos, true, script, place, text.len())
+        let mut places = Layout::new(table(b"GPOS"), gpos, true, script, place, count, *left)
             .with_changes(changes);
         let engine = Engine::new(options.script, rules.script);
         let first = options.first_features();
@@ -358,8 +374,9 @@ impl Font {
         // The marks of Hebrew only fit if the font knows about the script.
         let has_places = self.table(b"GPOS").is_some()
             && (engine != Engine::Hebrew || places.script == Some(*b"hebr"));
-        let places = has_places.then_some((&mut places, &rules.used[..]));
-        self.place(&mut buffer, engine, options, places);
+        let with_places = has_places.then_some((&mut places, &rules.used[..]));
+        self.place(&mut buffer, engine, options, with_places);
+        *left = left.saturating_sub(rules.effort() + places.effort());
         let glyphs = buffer.glyphs.iter().zip(&buffer.positions);
         let mut placed: Vec<Placed> = glyphs
             .map(|(glyph, position)| Placed {
@@ -514,7 +531,8 @@ mod tests {
 
     fn shape(font: &Sample, text: &str, options: Options) -> Vec<Placed> {
         let text: Vec<char> = text.chars().collect();
-        font.font().shape(&[], &text, &[], options)
+        font.font()
+            .shape(&[], &text, &[], options, &mut { usize::MAX })
     }
 
     #[test]

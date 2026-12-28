@@ -25,6 +25,9 @@ const MAX_ZOOM: f64 = 32.0;
 /// The size in pixels at which the direction of lines is looked at.
 const SAMPLE: f64 = 128.0;
 
+/// Hardly any letter has more lines than this.
+const MANY_LINES: usize = 1000;
+
 /// Nothing can be drawn outside of this.
 pub(super) const ENDLESS: Area = Area {
     x0: i32::MIN / 4,
@@ -239,16 +242,33 @@ impl Pen {
             Shape::Drawing(drawing) => {
                 lines_effort(&drawing.path, drawing.length, self.manner.scale, longest)
             }
-            // Those of letters are too few to matter, unless they are
-            // stretched so much that each of them goes through everything.
-            Shape::Glyph(_) if self.manner.local.is_none() => 0,
-            Shape::Glyph(_) => self.with_path(shape, |_, bounds| {
+            // Those of letters are too few to matter, unless there are more
+            // than in any normal one, or they are stretched so much that each
+            // of them goes through everything.
+            Shape::Glyph(id) if self.manner.local.is_none() => {
+                let outline = self.manner.font.as_ref().map(|(_, font)| font.outline(*id));
+                outline.map_or(0, |outline| {
+                    self.many_lines_effort(&outline.path, outline.length, longest)
+                })
+            }
+            Shape::Glyph(_) => self.with_path(shape, |path, bounds| {
                 let zero = Point::default();
                 let work = bounds.and_then(|bounds| Work::new(&self.manner, bounds, zero, None));
                 let zoom = work.map_or(0, |work| work.zoom as usize);
-                if zoom > 8 { 50 * zoom * longest } else { 0 }
+                let stretched = if zoom > 8 { 50 * zoom * longest } else { 0 };
+                stretched.saturating_add(self.many_lines_effort(path, path.length(), longest))
             }),
         }
+    }
+
+    /// The same for a letter with a lot of lines, which are short most of the
+    /// time.
+    fn many_lines_effort(&self, path: &Path, length: Point, longest: usize) -> usize {
+        let count = path.segments.len();
+        if count < MANY_LINES {
+            return 0;
+        }
+        lines_effort(path, length, self.manner.scale, longest).saturating_sub(1200 * count)
     }
 
     /// The pixels that a letter can touch, wherever in a pixel it starts.

@@ -1,5 +1,7 @@
 //! Small fonts for tests, and a way to write their tables.
 
+use std::sync::Arc;
+
 use super::Font;
 use super::shape::{Options, Placed};
 use crate::unicode;
@@ -162,6 +164,11 @@ pub(super) struct Sample {
     tables: Vec<([u8; 4], Vec<u8>)>,
 }
 
+/// Reads a file without a limit.
+pub(super) fn load(data: &[u8]) -> Vec<Font> {
+    Font::load(data, &mut { usize::MAX }, &Arc::default())
+}
+
 impl Sample {
     pub(super) fn new(chars: &str) -> Self {
         let chars: Vec<char> = chars.chars().collect();
@@ -197,7 +204,7 @@ impl Sample {
     }
 
     pub(super) fn font(&self) -> Font {
-        Font::load(&self.data()).remove(0)
+        load(&self.data()).remove(0)
     }
 
     /// The whole file.
@@ -272,7 +279,8 @@ impl Sample {
             kerning: true,
             vertical: false,
         };
-        self.font().shape(&[], &chars, &[], options)
+        self.font()
+            .shape(&[], &chars, &[], options, &mut { usize::MAX })
     }
 
     /// The characters of the glyphs that are chosen for a text. Those that the

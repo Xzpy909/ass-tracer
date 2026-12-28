@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::Font;
 use super::names::Called;
+use super::{Font, Reading};
 
 /// The fonts that can be used, and the rules for choosing between them.
 #[derive(Debug, Default)]
@@ -17,7 +17,36 @@ pub(crate) struct FontSet {
     numbers: HashMap<String, usize>,
     /// The order in which to try the fonts, for each kind that was wanted.
     orders: HashMap<Wanted, Arc<[usize]>>,
+    /// How much of new files may still be looked at or stored, apart from
+    /// what each brings with it.
+    room: Room,
+    reading: Arc<Reading>,
 }
+
+/// A number of bytes.
+#[derive(Debug)]
+struct Room(usize);
+
+impl Default for Room {
+    fn default() -> Self {
+        Self(1 << 26)
+    }
+}
+
+/// How much a file may take up, compared to its size. Files with many typefaces
+/// that share everything else would be a lot larger in memory.
+const GROWTH: usize = 16;
+
+/// How many numbers of fonts are remembered for all kinds that were wanted.
+const MAX_ORDERS: usize = 1 << 22;
+
+/// About how many nanoseconds it takes to find out how well a font fits, and
+/// whether it has a character.
+const COMPARE: usize = 300;
+const LOOK: usize = 30;
+
+/// About how many nanoseconds it takes to read a point of an outline.
+const POINT: usize = 100;
 
 /// What a font should be like.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -31,11 +60,22 @@ pub(crate) struct Wanted {
 impl FontSet {
     /// Adds all typefaces of a font file, and says how many there were.
     pub(crate) fn add(&mut self, data: &[u8]) -> usize {
-        let fonts = Font::load(data);
+        let mut room = self.room.0.saturating_add(GROWTH * data.len());
+        let fonts = Font::load(data, &mut room, &self.reading);
+        // What was not needed is not for others.
+        self.room.0 = self.room.0.min(room);
         let count = fonts.len();
         self.fonts.extend(fonts.into_iter().map(Arc::new));
         self.orders.clear();
         count
+    }
+
+    /// Starts with a new picture. Reading outlines may take about this many
+    /// nanoseconds.
+    pub(crate) fn start_picture(&mut self, limit: usize) {
+        if self.reading.start(limit.div_ceil(POINT)) {
+            self.reading.forget(&self.fonts);
+        }
     }
 
     /// The names of all families, each of them once.
@@ -84,7 +124,20 @@ impl FontSet {
     /// family, and then all others.
     ///
     /// If none has a character, the first one is taken without it.
-    pub(crate) fn order(&mut self, wanted: Wanted) -> Arc<[usize]> {
+    ///
+    /// `left` is about how many nanoseconds it may take, and gets lower. If
+    /// that is not enough, there are no fonts.
+    pub(crate) fn order(&mut self, wanted: Wanted, left: &mut usize) -> Arc<[usize]> {
+        if !self.orders.contains_key(&wanted) {
+            let rest = left.checked_sub(COMPARE * self.fonts.len());
+            *left = rest.unwrap_or(0);
+            if rest.is_none() {
+                return Arc::default();
+            }
+            if (self.orders.len() + 1) * self.fonts.len() > MAX_ORDERS {
+                self.orders.clear();
+            }
+        }
         let order = self.orders.entry(wanted).or_insert_with(|| {
             let (name, _) = &self.families[wanted.family];
             let mut order: Vec<usize> = (0..self.fonts.len()).collect();
@@ -106,11 +159,15 @@ impl FontSet {
         Arc::clone(order)
     }
 
-    /// The first font that has a character, or simply the first one.
-    pub(crate) fn find(&self, order: &[usize], c: char) -> Option<usize> {
-        let mut order = order.iter().copied();
-        let first = order.clone().next();
-        order.find(|i| self.fonts[*i].glyph(c).is_some()).or(first)
+    /// The first font that has a character, or simply the first one. `left` is
+    /// about how many nanoseconds it may take, and gets lower.
+    pub(crate) fn find(&self, order: &[usize], c: char, left: &mut usize) -> Option<usize> {
+        let most = left.div_ceil(LOOK);
+        let mut tried = order.iter().copied().take(most).enumerate();
+        let found = tried.find(|(_, i)| self.fonts[*i].glyph(c).is_some());
+        let count = found.map_or(order.len(), |(place, _)| place);
+        *left = left.saturating_sub(LOOK * count);
+        found.map(|(_, i)| i).or(order.first().copied())
     }
 }
 
@@ -161,7 +218,7 @@ mod tests {
             weight,
             italic,
         };
-        set.order(wanted)[0]
+        set.order(wanted, &mut { usize::MAX })[0]
     }
 
     #[test]
@@ -198,10 +255,11 @@ mod tests {
             weight: 400,
             italic: false,
         };
-        let order = set.order(wanted);
-        let found = ['a', 'b', 'c', 'd'].map(|c| set.find(&order, c));
+        let mut left = usize::MAX;
+        let order = set.order(wanted, &mut left);
+        let found = ['a', 'b', 'c', 'd'].map(|c| set.find(&order, c, &mut left));
         assert_eq!(found, [second, first_one, second, second].map(Some));
-        assert_eq!(set.find(&[], 'a'), None);
+        assert_eq!(set.find(&[], 'a', &mut left), None);
     }
 
     #[test]

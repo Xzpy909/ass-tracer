@@ -15,6 +15,8 @@ mod text;
 mod threads;
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::NonZero;
 use std::thread;
 use std::time::Duration;
@@ -22,10 +24,10 @@ use std::time::Duration;
 use crate::color::{ColorSpace, Conversion};
 use crate::font::FontSet;
 use crate::raster::Area;
-use crate::script::{Script, ScriptInfo, Style};
-use event::Drawings;
+use crate::script::{Event, Script, ScriptInfo, Style, StyleNames};
+use event::{Drawings, Program};
 use glyphs::Tools;
-use kept::{Job, Kept, Shared};
+use kept::{Job, Kept, Left, Shared};
 pub use layer::{Layer, Mask};
 pub use overrides::StyleOverrides;
 use paint::Changes;
@@ -39,6 +41,12 @@ const MAX_SIDE: u32 = 1 << 15;
 
 /// How long the drawing of one event may take, if nobody says something else.
 const LIMIT: Duration = Duration::from_millis(250);
+
+/// How many times longer all events of a picture may take together.
+const EVENTS: usize = 8;
+
+/// How many bytes the masks of a picture may have for each of its pixels.
+const MEMORY: usize = 256;
 
 /// A picture to lay over the video.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -138,6 +146,7 @@ pub struct Renderer {
 struct Known {
     info: ScriptInfo,
     styles: Vec<Style>,
+    names: StyleNames,
     /// The version of the list of events.
     events: u64,
 }
@@ -228,6 +237,13 @@ impl Renderer {
     /// Sets about how long the drawing of a single event may take. The parts
     /// that come after that are left out, so that a mistake in a script does
     /// not stop the video. Without this call, it is a quarter of a second.
+    ///
+    /// Choosing the letters may take as long again, and so may reading their
+    /// shapes from the fonts. All events of a picture together may take eight
+    /// times as long, and there is a limit for their memory. What is too much
+    /// for one picture comes with the next ones. With `None`, there are only
+    /// the limits for files that make no sense, and fonts and scripts of
+    /// strangers can stop the program.
     ///
     /// Nobody looks at a clock. The time is estimated from the size of
     /// everything, so that pictures are the same on all computers.
@@ -372,16 +388,25 @@ impl Renderer {
         self.choose_events(script, time);
         let screen = self.screen();
         let scales = self.scales(script);
+        let limit = self.limit.map_or(usize::MAX, |limit| {
+            usize::try_from(limit.as_nanos()).unwrap_or(usize::MAX)
+        });
+        let most = limit.saturating_mul(EVENTS);
+        let pixels = screen.size().max(1 << 20);
+        self.fonts.start_picture(limit);
         let mut shared = Shared {
             script,
             fonts: &mut self.fonts,
             store: &mut self.store,
-            overrides: &self.overrides,
             scales,
             screen,
-            limit: self.limit.map_or(usize::MAX, |limit| {
-                usize::try_from(limit.as_nanos()).unwrap_or(usize::MAX)
-            }),
+            limit,
+            left: Left {
+                shaping: most,
+                drawing: most,
+                painting: most,
+                memory: self.limit.map_or(usize::MAX, |_| MEMORY * pixels),
+            },
             colors: Conversion::new(script.info.color_space(), self.color_space),
         };
         for kept in &mut self.kept {
@@ -392,6 +417,9 @@ impl Renderer {
             .chunk_by_mut(|a, b| a.event.layer == b.event.layer)
         {
             avoid_collisions(layer);
+        }
+        for kept in &self.kept {
+            kept.stay(&mut shared.left);
         }
         let mut jobs = Vec::new();
         for kept in &mut self.kept {
@@ -405,7 +433,7 @@ impl Renderer {
             }
         }
         self.has_changed |= !self.changes.is_empty();
-        self.store.next(16 * screen.size().max(1 << 20));
+        self.store.next(16 * pixels);
     }
 
     /// Keeps what is known about events that are still visible, and starts
@@ -423,6 +451,7 @@ impl Renderer {
         let known = self.known.get_or_insert_with(|| Known {
             info: script.info.clone(),
             styles: script.styles.clone(),
+            names: StyleNames::new(&script.styles),
             events: version,
         });
         known.events = version;
@@ -433,53 +462,30 @@ impl Renderer {
             return;
         }
 
-        let old = std::mem::take(&mut self.kept);
-        let mut old: Vec<Option<Kept>> = old.into_iter().map(Some).collect();
-        let scales = self.scales(script);
-        // Most of the time, the next one is the one after the last one.
-        let mut next = 0;
+        let mut before = Before::new(std::mem::take(&mut self.kept), same_list);
         for index in visible {
             let event = &script.events[index];
-            let is_same = |kept: &Kept| {
-                if same_list {
-                    kept.index == index
-                } else {
-                    kept.event == *event
-                }
-            };
-            let mut places = (next..old.len()).chain(0..next);
-            let place = places.find(|i| old[*i].as_ref().is_some_and(is_same));
-            let known = place.and_then(|i| {
-                next = i + 1;
-                old[i].take()
-            });
-            let kept = match known {
+            let kept = match before.take(index, event) {
                 Some(mut kept) if is_known => {
                     kept.index = index;
                     kept
                 }
-                known => {
-                    let mut shared = Shared {
-                        script,
-                        fonts: &mut self.fonts,
-                        store: &mut self.store,
-                        overrides: &self.overrides,
-                        scales,
-                        screen: Area::default(),
-                        limit: 0,
-                        colors: None,
-                    };
-                    let mut kept = Kept::new(index, event, &mut shared, &mut self.drawings);
-                    if let Some(known) = known {
-                        kept.home = known.home;
-                        kept.layers = known.layers;
+                old => {
+                    let (overrides, fonts) = (&self.overrides, &mut self.fonts);
+                    let drawings = &mut self.drawings;
+                    let names = &known.names;
+                    let program = Program::new(script, names, event, overrides, fonts, drawings);
+                    let mut kept = Kept::new(index, event, program);
+                    if let Some(old) = old {
+                        kept.home = old.home;
+                        kept.layers = old.layers;
                     }
                     kept
                 }
             };
             self.kept.push(kept);
         }
-        for kept in old.into_iter().flatten() {
+        for kept in before.events.into_iter().flatten() {
             self.changes.compare(&kept.layers, &[]);
         }
     }
@@ -488,6 +494,81 @@ impl Renderer {
         let picture = (self.width, self.height);
         let stored = self.video_size;
         Scale::new(&script.info, picture, self.margins, stored, &self.overrides)
+    }
+}
+
+/// The events that were visible before, while those that still are get sorted
+/// out.
+struct Before {
+    events: Vec<Option<Kept>>,
+    /// Whether the numbers of the events are still the same.
+    same_list: bool,
+    /// Most of the time, the next one is the one after the last one.
+    next: usize,
+    /// If not, this helps to find it.
+    places: Option<HashMap<u64, Vec<usize>>>,
+}
+
+impl Before {
+    fn new(events: Vec<Kept>, same_list: bool) -> Self {
+        Self {
+            events: events.into_iter().map(Some).collect(),
+            same_list,
+            next: 0,
+            places: None,
+        }
+    }
+
+    fn is_same(&self, place: usize, index: usize, event: &Event) -> bool {
+        let kept = self.events.get(place).and_then(Option::as_ref);
+        kept.is_some_and(|kept| {
+            if self.same_list {
+                kept.index == index
+            } else {
+                kept.event == *event
+            }
+        })
+    }
+
+    fn key(&self, index: usize, event: &Event) -> u64 {
+        if self.same_list {
+            return index as u64;
+        }
+        let mut hasher = DefaultHasher::new();
+        let numbers = [event.start, event.end];
+        let margins = [event.margin_l, event.margin_r, event.margin_v];
+        (event.read_order, event.layer, numbers, margins).hash(&mut hasher);
+        (&event.style, &event.name, &event.effect_text, &event.text).hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Finds an event, and takes it out.
+    fn take(&mut self, index: usize, event: &Event) -> Option<Kept> {
+        let mut place = self.next;
+        if !self.is_same(place, index, event) {
+            if self.places.is_none() {
+                let mut places: HashMap<u64, Vec<usize>> = HashMap::new();
+                for (i, kept) in self.events.iter().enumerate().rev() {
+                    if let Some(kept) = kept {
+                        let key = self.key(kept.index, &kept.event);
+                        places.entry(key).or_default().push(i);
+                    }
+                }
+                self.places = Some(places);
+            }
+            let key = self.key(index, event);
+            let places = self.places.as_mut()?.get_mut(&key)?;
+            // Some of them can be gone already.
+            while self.events[*places.last()?].is_none() {
+                places.pop();
+            }
+            place = places.pop()?;
+            if !self.is_same(place, index, event) {
+                return None;
+            }
+        }
+        self.next = place + 1;
+        self.events[place].take()
     }
 }
 
@@ -533,6 +614,10 @@ fn make(mut jobs: Vec<Job>, limit: usize, tools: &mut Vec<Tools>, store: &Store)
     share(jobs.iter(), tools, |job, tools| job.make(tools));
 }
 
+/// How many events of a layer keep out of the way of others. There is no room on
+/// the screen for more.
+const MAX_NEIGHBOURS: usize = 2048;
+
 /// Moves events of one layer up or down until none covers another.
 fn avoid_collisions(events: &mut [Kept]) {
     let overlap = |a: &Area, b: &Area| !a.intersect(b).is_empty();
@@ -544,7 +629,9 @@ fn avoid_collisions(events: &mut [Kept]) {
         };
         if home.height() == area.height() && !used.iter().any(|other| overlap(other, &home)) {
             kept.shift(home.y0 - area.y0);
-            used.push(home);
+            if used.len() < MAX_NEIGHBOURS {
+                used.push(home);
+            }
         } else {
             kept.home = None;
         }
@@ -553,6 +640,7 @@ fn avoid_collisions(events: &mut [Kept]) {
         let (Some(area), None) = (kept.movable_area(), kept.home) else {
             continue;
         };
+        // They are in order, apart from the last one.
         used.sort_by_key(|area| area.y0);
         let mut place = area;
         let height = place.y1 - place.y0;
@@ -573,7 +661,9 @@ fn avoid_collisions(events: &mut [Kept]) {
             used.iter().for_each(&mut avoid);
         }
         kept.shift(place.y0 - area.y0);
-        used.push(place);
+        if used.len() < MAX_NEIGHBOURS {
+            used.push(place);
+        }
         kept.home = Some(place);
     }
 }

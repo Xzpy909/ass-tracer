@@ -11,11 +11,15 @@ use crate::color::{Color, Rgb};
 use crate::drawing::{DrawCommand, Point};
 use crate::font::FontSet;
 use crate::path::{Bounds, Path, Segment};
-use crate::script::{BorderStyle, Effect, Event, Script, Style, WrapStyle};
+use crate::script::{BorderStyle, Effect, Event, Script, Style, StyleNames, WrapStyle};
 use crate::tags::{Axis, ClipShape, FontSize, KaraokeKind, Paint, Tag, TextItem, parse_text};
 
 /// Stronger blur takes long and leaves nothing to see.
 const MAX_BLUR: f64 = 100.0;
+
+/// How many letters and drawings an event can have. The rest of it is left
+/// out: it would take too long.
+const MAX_SYMBOLS: usize = 1 << 17;
 
 /// Everything that decides how a letter looks.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -181,6 +185,7 @@ pub(super) struct ShapeClip {
     pub(super) path: Path,
     /// About how long all lines are together, horizontally and vertically.
     pub(super) length: Point,
+    pub(super) bounds: Option<Bounds>,
 }
 
 /// The text of an event with all tags understood.
@@ -315,6 +320,7 @@ impl Look {
 impl Program {
     pub(super) fn new(
         script: &Script,
+        names: &StyleNames,
         event: &Event,
         overrides: &StyleOverrides,
         fonts: &mut FontSet,
@@ -327,12 +333,14 @@ impl Program {
         let is_placed = effect.is_some() || items.iter().any(places);
         // Viewers can only change those that do not have an exact place.
         let overrides = (!is_placed).then_some(overrides);
-        let mut style = script.style(&event.style).into_owned();
+        let mut style = names.style(script, &event.style).into_owned();
         if let Some(overrides) = overrides {
             overrides.apply(&mut style, f64::from(height));
         }
         let mut reader = Reader {
             script,
+            names,
+            resets: HashMap::new(),
             own_style: &style,
             style: Cow::Borrowed(&style),
             start: 0,
@@ -371,6 +379,9 @@ impl Program {
         let start = Format::new(&style, reader.fonts);
         reader.program.starts.push(start);
         for item in items {
+            if reader.program.symbols.len() >= MAX_SYMBOLS {
+                break;
+            }
             reader.item(item);
         }
         let mut program = reader.program;
@@ -513,6 +524,10 @@ fn size_or(size: f64, original: f64) -> f64 {
 /// Goes through the text of an event.
 struct Reader<'a> {
     script: &'a Script,
+    names: &'a StyleNames,
+    /// The styles that `\r` went to, and their places among the starts of the
+    /// program.
+    resets: HashMap<String, usize>,
     own_style: &'a Style,
     /// The style that tags without a value go back to, and its place among
     /// the starts of the program.
@@ -533,7 +548,8 @@ impl Reader<'_> {
     fn item(&mut self, item: TextItem) {
         match item {
             TextItem::Text(text) => {
-                for c in text.chars() {
+                let room = MAX_SYMBOLS - self.program.symbols.len();
+                for c in text.chars().take(room) {
                     self.push(Symbol::Char(if c == '\t' { ' ' } else { c }));
                 }
             }
@@ -695,13 +711,24 @@ impl Reader<'_> {
                 self.karaoke.restart = true;
             }
             Tag::Reset(name) => {
-                match name.and_then(|name| self.script.named_style(name)) {
-                    Some(mut named) => {
+                let named = name.and_then(|name| {
+                    let style = self.names.named_style(self.script, name)?;
+                    Some((name, style))
+                });
+                match named {
+                    Some((name, mut named)) => {
                         if let Some(overrides) = self.overrides {
                             overrides.apply(named.to_mut(), program.screen.y);
                         }
-                        self.start = program.starts.len();
-                        program.starts.push(Format::new(&named, self.fonts));
+                        self.start = match self.resets.get(name) {
+                            Some(start) => *start,
+                            None => {
+                                program.starts.push(Format::new(&named, self.fonts));
+                                let start = program.starts.len() - 1;
+                                self.resets.insert(name.to_owned(), start);
+                                start
+                            }
+                        };
                         self.style = named;
                     }
                     None => {
@@ -775,6 +802,7 @@ impl Reader<'_> {
                     ShapeClip {
                         inverse,
                         length: path.length(),
+                        bounds: path.bounds(),
                         path,
                     }
                 });
@@ -886,6 +914,7 @@ mod tests {
         let mut fonts = FontSet::default();
         Program::new(
             script,
+            &StyleNames::new(&script.styles),
             &event,
             &StyleOverrides::default(),
             &mut fonts,

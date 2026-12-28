@@ -9,6 +9,17 @@ use crate::path::Path;
 /// Glyphs can be made of other glyphs. These limits stop hostile fonts.
 const MAX_DEPTH: u32 = 8;
 const MAX_PARTS: u32 = 256;
+/// More points than this are not even possible in a glyph without parts.
+const MAX_POINTS: usize = 1 << 16;
+
+/// How much was done for a glyph so far.
+#[derive(Default)]
+struct Effort {
+    parts: u32,
+    points: usize,
+    /// The same for what changes in variable fonts.
+    changes: usize,
+}
 
 /// The points of a glyph.
 #[derive(Default)]
@@ -63,8 +74,11 @@ const SCALES_OFFSET: u16 = 0x0800;
 
 impl Font {
     /// The outline of a glyph, and how much wider than by default it is.
-    pub(super) fn glyf_outline(&self, glyph: u16) -> Option<(Path, f64)> {
-        let shape = self.glyf_shape(glyph, 0, &mut 0)?;
+    pub(super) fn glyf_outline(&self, glyph: u16, effort: &mut usize) -> Option<(Path, f64)> {
+        let mut done = Effort::default();
+        let shape = self.glyf_shape(glyph, 0, &mut done);
+        *effort += done.points + done.changes;
+        let shape = shape?;
         let mut path = Path::default();
         let mut start = 0;
         for end in shape.ends {
@@ -109,7 +123,7 @@ impl Font {
         }
     }
 
-    fn glyf_shape(&self, glyph: u16, depth: u32, count: &mut u32) -> Option<Shape> {
+    fn glyf_shape(&self, glyph: u16, depth: u32, effort: &mut Effort) -> Option<Shape> {
         let data = self.glyph_data(glyph)?;
         // Whatever the points say, the glyph starts that far to the right.
         let left = self.left_space(glyph).map(f64::from);
@@ -118,9 +132,10 @@ impl Font {
         let contours = i16_at(data, 0)?;
         if let Ok(contours) = usize::try_from(contours) {
             let mut shape = simple(data, contours)?;
+            effort.points += shape.points.len();
             shape.start = start;
             let Shape { points, ends, .. } = &shape;
-            if let Some(changes) = self.point_changes(glyph, points, ends) {
+            if let Some(changes) = self.point_changes(glyph, points, ends, effort) {
                 for (point, change) in shape.points.iter_mut().zip(&changes) {
                     point.x += change.x;
                     point.y += change.y;
@@ -135,7 +150,7 @@ impl Font {
             ..Shape::default()
         };
         let places: Vec<Point> = parts.iter().map(|part| part.placement.offset).collect();
-        if let Some(changes) = self.point_changes(glyph, &places, &[]) {
+        if let Some(changes) = self.point_changes(glyph, &places, &[], effort) {
             for (part, change) in parts.iter_mut().zip(&changes) {
                 part.placement.offset.x += change.x;
                 part.placement.offset.y += change.y;
@@ -143,11 +158,11 @@ impl Font {
             whole.change_width(&changes);
         }
         for part in parts {
-            *count += 1;
-            if depth >= MAX_DEPTH || *count > MAX_PARTS {
+            effort.parts += 1;
+            if depth >= MAX_DEPTH || effort.parts > MAX_PARTS || effort.points > MAX_POINTS {
                 break;
             }
-            let Some(shape) = self.glyf_shape(part.glyph, depth + 1, count) else {
+            let Some(shape) = self.glyf_shape(part.glyph, depth + 1, effort) else {
                 continue;
             };
             let mut placement = part.placement;
@@ -187,14 +202,21 @@ impl Font {
 
     /// How the points of a glyph move in this form of the font. There are more
     /// at the end for the width.
-    fn point_changes(&self, glyph: u16, points: &[Point], ends: &[usize]) -> Option<Vec<Point>> {
+    fn point_changes(
+        &self,
+        glyph: u16,
+        points: &[Point],
+        ends: &[usize],
+        effort: &mut Effort,
+    ) -> Option<Vec<Point>> {
         if self.place.is_empty() {
             return None;
         }
         let gvar = self.table(b"gvar")?;
         let mut points = points.to_vec();
         points.extend([Point::default(); EXTRA_POINTS]);
-        variations::point_changes(gvar, glyph, &self.place, &points, ends)
+        let changes = &mut effort.changes;
+        variations::point_changes(gvar, glyph, &self.place, &points, ends, changes)
     }
 }
 
@@ -373,7 +395,7 @@ mod tests {
     }
 
     fn outline(font: &Font, glyph: u16) -> Vec<Segment> {
-        font.glyf_outline(glyph).unwrap().0.segments
+        font.glyf_outline(glyph, &mut 0).unwrap().0.segments
     }
 
     /// A triangle from 100 to 200 on both axes.
@@ -393,7 +415,7 @@ mod tests {
         let outline = outline(&font, 0);
         assert_eq!(outline[0], Segment::Move(a));
         assert_eq!(outline[1..], [a, b, c, a].map(Segment::Line));
-        assert!(font.glyf_outline(1).is_none());
+        assert!(font.glyf_outline(1, &mut 0).is_none());
     }
 
     #[test]

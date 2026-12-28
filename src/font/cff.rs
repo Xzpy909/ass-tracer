@@ -11,6 +11,9 @@ use crate::path::Path;
 /// Limits that no real glyph reaches, against hostile fonts.
 const MAX_DEPTH: u32 = 10;
 const MAX_STEPS: u32 = 200_000;
+const MAX_STACK: usize = 513;
+/// How much of a dictionary is read. It has a few dozen entries.
+const MAX_DICTIONARY: usize = 4096;
 
 /// Where the objects of an index are: they are numbered from zero.
 #[derive(Clone, Copy, Debug, Default)]
@@ -93,6 +96,7 @@ impl Index {
 
 /// Finds the values of an entry in a dictionary.
 fn entry(dict: &[u8], wanted: u16) -> Option<Vec<f64>> {
+    let dict = &dict[..dict.len().min(MAX_DICTIONARY)];
     let mut values = Vec::new();
     let mut pos = 0;
     while let Some(&byte) = dict.get(pos) {
@@ -225,6 +229,11 @@ impl Cff {
         }
     }
 
+    /// About how many bytes were looked at to find all parts, at most.
+    pub(super) fn effort(&self) -> usize {
+        4 * MAX_DICTIONARY * self.parts.len()
+    }
+
     /// Whether this is the second version of the format.
     pub(super) fn is_second(&self) -> bool {
         self.is_second
@@ -263,12 +272,14 @@ impl Cff {
         }
     }
 
-    /// Draws a glyph. Variable fonts have changes for it.
+    /// Draws a glyph. Variable fonts have changes for it. The number of steps
+    /// is added to `effort`.
     pub(super) fn outline(
         &self,
         data: &[u8],
         glyph: u16,
         changes: Option<Changes>,
+        effort: &mut usize,
     ) -> Option<Path> {
         let part = self.part(data, glyph)?;
         let part = self.parts.get(part).copied().unwrap_or_default();
@@ -288,6 +299,7 @@ impl Cff {
             steps: 0,
         };
         machine.run(self.glyphs.get(data, usize::from(glyph))?, 0);
+        *effort += machine.steps as usize;
         Some(machine.path)
     }
 }
@@ -369,7 +381,7 @@ impl<'a> Machine<'a> {
         while let Some(&byte) = code.get(pos) {
             pos += 1;
             self.steps += 1;
-            if self.steps > MAX_STEPS || depth > MAX_DEPTH || self.stack.len() > 513 {
+            if self.steps > MAX_STEPS || depth > MAX_DEPTH || self.stack.len() > MAX_STACK {
                 return None;
             }
             let next = |i: usize| code.get(pos + i).copied().map(i32::from);
@@ -462,7 +474,15 @@ impl<'a> Machine<'a> {
         let count = self.stack.pop()? as usize;
         let shares = match self.shares.take() {
             Some(shares) => shares,
-            None => self.changes?.shares(self.list)?.collect(),
+            None => {
+                let changes = self.changes?;
+                let shares = changes.shares(self.list)?;
+                if shares.len() > MAX_STACK {
+                    return None;
+                }
+                self.steps += shares.len() as u32 / 8;
+                shares.collect()
+            }
         };
         let size = count.checked_mul(shares.len() + 1)?;
         let first = self.stack.len().checked_sub(size)?;
@@ -686,7 +706,7 @@ mod tests {
     fn draw(program: &str) -> Vec<Segment> {
         let font = font(&[program], &[], &[]);
         let cff = Cff::parse(&font).unwrap();
-        cff.outline(&font, 0, None).unwrap().segments
+        cff.outline(&font, 0, None, &mut 0).unwrap().segments
     }
 
     #[test]
@@ -783,13 +803,13 @@ mod tests {
         let global = ["30 hlineto endchar"];
         let font = font(&glyphs, &local, &global);
         let cff = Cff::parse(&font).unwrap();
-        let outline = |glyph: u16| cff.outline(&font, glyph, None).unwrap().segments;
+        let outline = |glyph: u16| cff.outline(&font, glyph, None, &mut 0).unwrap().segments;
         assert_eq!(outline(0), draw("10 20 rmoveto 30 hlineto 5 hlineto"));
         // The end is the end, even in there.
         assert_eq!(outline(1), draw("10 20 rmoveto 30 hlineto"));
         // One that uses itself stops at some point.
         assert_eq!(outline(2), draw("10 20 rmoveto"));
-        assert!(cff.outline(&font, 3, None).is_none());
+        assert!(cff.outline(&font, 3, None, &mut 0).is_none());
     }
 
     #[test]
@@ -834,7 +854,8 @@ mod tests {
                 font.extend([&code("4 Subrs"), part].map(|part| &part[..]).concat());
             }
             let cff = Cff::parse(&font).unwrap();
-            let drawn = [0, 1, 2].map(|glyph| cff.outline(&font, glyph, None).unwrap().segments);
+            let drawn =
+                [0, 1, 2].map(|glyph| cff.outline(&font, glyph, None, &mut 0).unwrap().segments);
             let [short, long] = [10, 20].map(|x| draw(&format!("0 0 rmoveto {x} hlineto")));
             assert_eq!(drawn, [short, long.clone(), long]);
         }
@@ -876,7 +897,9 @@ mod tests {
             let table = cff.changes(&font).unwrap();
             let shares = variations::shares(table, &[place]).unwrap();
             let changes = Changes::new(table, &shares);
-            cff.outline(&font, glyph, Some(changes)).unwrap().segments
+            cff.outline(&font, glyph, Some(changes), &mut 0)
+                .unwrap()
+                .segments
         };
         assert_eq!(drawn(0, 0.0), draw("100 200 rmoveto 30 hlineto"));
         assert_eq!(drawn(0, 0.5), draw("105 210 rmoveto 30 hlineto"));

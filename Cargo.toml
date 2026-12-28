@@ -19,3 +19,8 @@ harness = false
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
+
+# Some tests draw what somebody made to be slow. They still have all checks, but
+# without this they would take minutes.
+[profile.test]
+opt-level = 2
