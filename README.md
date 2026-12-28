@@ -50,12 +50,12 @@ Fonts are never loaded from the system: the app decides which ones to add. A let
 
 For a subtitle track in a Matroska file, give `CodecPrivate` to `Script::parse`. Then add what `Event::from_matroska` makes of each packet to `script.events`.
 
-Players can say more about the video and its viewers:
+Players can say more about the video and its viewers, also while text is visible:
 
 - `set_size` when the window changes
 - `set_margins` if there are black bars, or if a part of the video is cut off
 - `set_video_size` for the size at which the video is stored, and `set_color_space` for how it stores colours
-- `set_overrides` for viewers who want other letters or colours
+- `set_overrides` for viewers who want other letters or colours, and to keep text above the controls of the player
 - `set_limit` for how long the drawing of an event may take, so that a mistake in a script does not stop the video
 
 The examples show what the parser makes of a file, draw one picture, and paint subtitles into a video with FFmpeg:

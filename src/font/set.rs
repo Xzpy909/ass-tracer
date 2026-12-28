@@ -38,9 +38,15 @@ impl FontSet {
         count
     }
 
-    pub(crate) fn set_default(&mut self, name: &str) {
-        self.default = name.to_lowercase();
-        self.orders.clear();
+    /// Returns whether it was another one before.
+    pub(crate) fn set_default(&mut self, name: &str) -> bool {
+        let name = name.to_lowercase();
+        let is_new = name != self.default;
+        if is_new {
+            self.default = name;
+            self.orders.clear();
+        }
+        is_new
     }
 
     pub(crate) fn get(&self, index: usize) -> &Arc<Font> {

@@ -16,7 +16,8 @@ pub struct StyleOverrides {
     /// By how much everything is larger, 1.0 is the normal size.
     pub size: f64,
     /// By how much text at the bottom is higher up, from 0.0 to 1.0, which is
-    /// at the top.
+    /// at the top. While the controls of a player are visible, their height
+    /// divided by that of the picture keeps text above them.
     pub raised: f64,
     /// The font family.
     pub font_name: Option<String>,
