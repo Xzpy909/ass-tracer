@@ -47,6 +47,7 @@ fn main() {
                 BorderStyle::Outline => 1,
                 BorderStyle::Box => 3,
                 BorderStyle::EventBox => 4,
+                other => panic!("no number for {other:?}"),
             },
             s.outline,
             s.shadow,

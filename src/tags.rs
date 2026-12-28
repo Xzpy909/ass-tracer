@@ -8,6 +8,7 @@ const MAX_DEPTH: u32 = 8;
 
 /// A piece of an event's text, in reading order.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum TextItem<'a> {
     /// Text to show as it is.
     Text(&'a str),
@@ -42,6 +43,7 @@ pub enum TextItem<'a> {
 /// they are written. The others affect the text after them.
 #[derive(Clone, Debug, PartialEq)]
 #[allow(missing_docs)] // the field names repeat the documentation of the variant
+#[non_exhaustive]
 pub enum Tag<'a> {
     /// `\b`: font weight, 400 is normal and 700 is bold.
     Bold(Option<u16>),
@@ -169,6 +171,7 @@ pub enum FontSize {
 
 /// How a karaoke syllable changes colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum KaraokeKind {
     /// `\k`: at once.
     Instant,

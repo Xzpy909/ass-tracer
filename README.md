@@ -58,6 +58,16 @@ Players can say more about the video and its viewers, also while text is visible
 - `set_overrides` for viewers who want other letters or colours, and to keep text above the controls of the player
 - `set_limit` for how long the drawing of an event may take, so that a mistake in a script does not stop the video
 
+Settings begin with their defaults. For example, this keeps text above controls that cover the lowest tenth of the picture:
+
+```rust
+let mut overrides = StyleOverrides::default();
+overrides.raised = 0.1;
+renderer.set_overrides(overrides);
+```
+
+`Margins`, `Style` and `Event` are made in the same way, so that new versions can add fields without breaking apps. For the same reason, a `match` on a `Tag` or a `WarningKind` needs a `_` arm.
+
 The examples show what the parser makes of a file, draw one picture, and paint subtitles into a video with FFmpeg:
 
 ```
