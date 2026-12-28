@@ -1,14 +1,29 @@
 //! Turning characters into glyphs with the rules that a font contains:
-//! ligatures, connected letters, kerning and marks in their places.
+//! ligatures, connected letters, syllables, kerning and marks in their
+//! places.
 
+mod arabic;
+mod characters;
 mod gpos;
 mod gsub;
+mod hangul;
+mod indic;
 mod kern;
+mod khmer;
+mod lookup;
+mod marks;
+mod myanmar;
+mod syllables;
 mod table;
+mod thai;
+mod universal;
 
 use super::Font;
-use crate::unicode::{self, Joining};
-use table::{Buffer, Gdef, Layout};
+use crate::unicode::{self, Mark};
+use gpos::Position;
+pub(super) use lookup::Lookups;
+use syllables::{Place, Roles, Syllable};
+use table::{ALWAYS, Buffer, Gdef, Layout, MARKED, RANDOM};
 
 /// How to shape a piece of text.
 #[derive(Clone, Copy, Debug)]
@@ -35,31 +50,49 @@ pub(crate) struct Placed {
     pub(crate) y: f64,
 }
 
-/// The shape of a letter that depends on its neighbours.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Form {
-    Isolated,
-    Initial,
-    Medial,
-    Final,
-}
-
-/// A glyph while rules are being applied.
+/// A character, and later the glyph for it, while rules are being applied.
 #[derive(Clone, Debug)]
 struct Glyph {
+    c: char,
     id: u16,
     cluster: usize,
-    form: Option<Form>,
     /// The width of a space that the font does not have.
     space: Option<f64>,
-    /// Kept only to separate its neighbours.
-    hidden: bool,
+    hidden: Hidden,
+    /// The features that are applied to it, as bits.
+    features: u32,
     kind: Kind,
     mark_class: u16,
-    /// Which ligature it is, or which one it sits on, and at which part.
-    /// Zero is none.
+    /// Where it belongs among other marks, see [`unicode::mark_order`].
+    order: u8,
+    /// Which ligature it is, or which one it sits on, and at which part. Zero
+    /// is none.
     ligature: u32,
     component: usize,
+    /// How many letters a ligature consists of.
+    parts: usize,
+    is_replaced: bool,
+    is_ligated: bool,
+    is_multiplied: bool,
+    // For scripts with syllables: which one it is in, what it does there, and
+    // where it goes.
+    syllable: Syllable,
+    role: Roles,
+    place: Place,
+}
+
+/// Characters that cannot be seen, and what they do to the rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hidden {
+    /// It can be seen.
+    No,
+    /// Rules skip it.
+    Yes,
+    // Only some rules skip the zero width joiner and non-joiner.
+    Joiner,
+    NonJoiner,
+    /// No rule skips it.
+    Kept,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +101,158 @@ enum Kind {
     Base,
     Ligature,
     Mark,
+}
+
+impl Glyph {
+    fn new(c: char, cluster: usize) -> Self {
+        let hidden = match c {
+            '\u{200c}' => Hidden::NonJoiner,
+            '\u{200d}' => Hidden::Joiner,
+            '\u{34f}' | '\u{180b}'..='\u{180d}' | '\u{180f}' | '\u{e0020}'..='\u{e007f}' => {
+                Hidden::Kept
+            }
+            c if unicode::is_invisible(c) => Hidden::Yes,
+            _ => Hidden::No,
+        };
+        let is_mark = unicode::mark(c) == Mark::NonSpacing && hidden == Hidden::No;
+        Self {
+            c,
+            id: 0,
+            cluster,
+            space: None,
+            hidden,
+            features: ALWAYS,
+            kind: if is_mark { Kind::Mark } else { Kind::Base },
+            mark_class: 0,
+            order: unicode::mark_order(c),
+            ligature: 0,
+            component: 0,
+            parts: 1,
+            is_replaced: false,
+            is_ligated: false,
+            is_multiplied: false,
+            syllable: Syllable::default(),
+            role: 0,
+            place: Place::End,
+        }
+    }
+
+    /// Turns it into another character that takes its place.
+    fn become_character(&mut self, c: char) {
+        let features = self.features;
+        *self = Self::new(c, self.cluster);
+        self.features = features;
+    }
+}
+
+/// Scripts that have the same rules about when to do what.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Engine {
+    Plain,
+    Arabic,
+    Hangul,
+    Hebrew,
+    Thai,
+    Indic,
+    Khmer,
+    Myanmar,
+    /// For all other scripts with syllables.
+    Universal,
+}
+
+/// The scripts for the last of them.
+const UNIVERSAL: [&[u8; 4]; 84] = [
+    b"adlm", b"ahom", b"bali", b"batk", b"bhks", b"brah", b"bugi", b"buhd", b"cakm", b"cham",
+    b"chrs", b"cpmn", b"diak", b"dogr", b"dupl", b"egyp", b"elym", b"gara", b"gong", b"gonm",
+    b"gran", b"gukh", b"hano", b"hmng", b"hmnp", b"java", b"kali", b"kawi", b"khar", b"khoj",
+    b"kits", b"krai", b"kthi", b"lana", b"lepc", b"limb", b"mahj", b"maka", b"mand", b"mani",
+    b"marc", b"medf", b"modi", b"mong", b"mtei", b"mult", b"nagm", b"nand", b"newa", b"nkoo",
+    b"onao", b"ougr", b"phag", b"phlp", b"plrd", b"rjng", b"rohg", b"saur", b"shrd", b"sidd",
+    b"sind", b"sinh", b"sogd", b"sogo", b"soyo", b"sund", b"sunu", b"sylo", b"tagb", b"takr",
+    b"tale", b"tavt", b"tfng", b"tglg", b"tibt", b"tirh", b"tnsa", b"todr", b"toto", b"tutg",
+    b"vith", b"wcho", b"yezi", b"zanb",
+];
+
+impl Engine {
+    /// The rules of the font are for a script that can be another one than
+    /// that of the text.
+    fn new(script: [u8; 4], rules: Option<[u8; 4]>) -> Self {
+        // Fonts that do not know about a script expect nothing special.
+        let is_general = rules == Some(*b"DFLT");
+        let is_known = !is_general && rules != Some(*b"latn");
+        match &script {
+            b"arab" => Self::Arabic,
+            b"syrc" if !is_general => Self::Arabic,
+            b"hang" => Self::Hangul,
+            b"hebr" => Self::Hebrew,
+            b"thai" | b"laoo" => Self::Thai,
+            b"khmr" => Self::Khmer,
+            b"mymr" if is_known && rules != Some(*b"mymr") => Self::Myanmar,
+            b"syrc" | b"mymr" => Self::Plain,
+            _ if !is_known => Self::Plain,
+            b"beng" | b"deva" | b"gujr" | b"guru" | b"knda" | b"mlym" | b"orya" | b"taml"
+            | b"telu" => match rules {
+                Some([.., b'3']) => Self::Universal,
+                _ => Self::Indic,
+            },
+            script if UNIVERSAL.contains(&script) => Self::Universal,
+            _ => Self::Plain,
+        }
+    }
+
+    /// The parts of a character that fonts expect for this script.
+    fn decomposed(self, c: char) -> Option<(char, char)> {
+        match (self, c) {
+            // These have glyphs of their own.
+            (Self::Indic, '\u{931}' | '\u{9dc}' | '\u{9dd}' | '\u{b94}') => None,
+            // The left part looks like another vowel. The right one has no
+            // character, so the whole one is used.
+            (Self::Khmer, '\u{17be}'..='\u{17c0}' | '\u{17c4}' | '\u{17c5}') => {
+                Some(('\u{17c1}', c))
+            }
+            _ => unicode::decomposed(c),
+        }
+    }
+
+    /// The single character that means the same as two.
+    fn composed(self, a: char, b: char) -> Option<char> {
+        let has_syllables = matches!(self, Self::Indic | Self::Khmer | Self::Universal);
+        match (a, b) {
+            // Vowels on two sides of a letter are needed in parts.
+            _ if has_syllables && unicode::is_mark(a) => None,
+            ('\u{9af}', '\u{9bc}') if self == Self::Indic => Some('\u{9df}'),
+            _ => unicode::composed(a, b),
+        }
+    }
+}
+
+/// Names of features, and how to apply them.
+type Features<'a> = (u8, &'a [&'a [u8; 4]]);
+
+impl Options {
+    /// The features that come before all others.
+    fn first_features(self) -> [Features<'static>; 3] {
+        let general: &[&[u8; 4]] = if self.right_to_left {
+            &[b"rtla"]
+        } else {
+            &[b"ltra", b"ltrm"]
+        };
+        [
+            (0, general),
+            (MARKED, &[b"rtlm", b"frac", b"numr", b"dnom"]),
+            (RANDOM, &[b"rand"]),
+        ]
+    }
+
+    /// The features that come after all others. Some fonts not only place
+    /// marks with those that are meant for that, but also choose them.
+    fn last_features(self) -> &'static [&'static [u8; 4]] {
+        if self.ligatures {
+            &[b"liga", b"clig", b"abvm", b"blwm", b"mark", b"mkmk"]
+        } else {
+            &[b"abvm", b"blwm", b"mark", b"mkmk"]
+        }
+    }
 }
 
 impl Font {
@@ -81,255 +266,198 @@ impl Font {
         after: &[char],
         options: Options,
     ) -> Vec<Placed> {
-        let gdef = Gdef::new(self.table(b"GDEF").unwrap_or_default());
-        let mut buffer = Buffer::new(self.glyphs(before, text, after, options), gdef);
-        if let Some(table) = self.table(b"GSUB") {
-            Layout::new(table, false).substitute(&mut buffer, options);
+        let table = |tag| self.table(tag).unwrap_or_default();
+        let [gsub, gpos] = &self.lookups;
+        let mut rules = Layout::new(table(b"GSUB"), gsub, false, options.script);
+        let mut places = Layout::new(table(b"GPOS"), gpos, true, options.script);
+        let engine = Engine::new(options.script, rules.script);
+        let first = options.first_features();
+        // The rules are for the direction in which a script is normally
+        // written, so other text is turned around. Numbers have only one.
+        let is_mirrored = options.right_to_left;
+        let is_letter = |c: &char| c.is_alphabetic() && !unicode::is_mark(*c);
+        let is_number = !options.right_to_left
+            && text.iter().any(|c| c.is_numeric())
+            && !text.iter().any(is_letter);
+        let turns = !is_number
+            && unicode::is_right_to_left(options.script)
+                .is_some_and(|right_to_left| right_to_left != options.right_to_left);
+        let options = Options {
+            right_to_left: options.right_to_left != turns,
+            ..options
+        };
+        let mut glyphs = characters::letters(text);
+        if turns {
+            characters::reverse(&mut glyphs);
         }
-        for glyph in &buffer.glyphs {
-            let advance = match glyph.space {
-                Some(width) => width * self.units_per_em,
-                None if glyph.hidden => 0.0,
-                None => self.advance(glyph.id),
-            };
-            buffer.positions.push(gpos::Position {
-                advance,
-                ..gpos::Position::default()
-            });
+        let glyphs = self.glyphs(glyphs, engine, options, is_mirrored, [&rules, &places]);
+        let mut buffer = Buffer::new(glyphs, Gdef::new(table(b"GDEF")));
+        match engine {
+            Engine::Plain | Engine::Hebrew | Engine::Thai => {
+                let general: Features = (0, &[b"ccmp", b"locl", b"rlig", b"calt", b"rclt"]);
+                let last = (0, options.last_features());
+                rules.stage(&mut buffer, &[&first[..], &[general, last]].concat());
+            }
+            Engine::Hangul => {
+                let jamo: Features = (MARKED, &[b"ljmo", b"vjmo", b"tjmo"]);
+                let general: Features = (0, &[b"ccmp", b"locl", b"rlig", b"rclt"]);
+                let last = (0, options.last_features());
+                rules.stage(&mut buffer, &[&first[..], &[jamo, general, last]].concat());
+            }
+            _ => {
+                rules.stage(&mut buffer, &first);
+                match engine {
+                    Engine::Arabic => {
+                        arabic::connect(&mut buffer.glyphs, before, after);
+                        arabic::replace(self, &mut rules, &mut buffer, options);
+                    }
+                    Engine::Indic => indic::replace(self, &mut rules, &mut buffer, options),
+                    Engine::Khmer => khmer::replace(self, &mut rules, &mut buffer),
+                    Engine::Myanmar => myanmar::replace(self, &mut rules, &mut buffer, options),
+                    _ => {
+                        arabic::connect(&mut buffer.glyphs, before, after);
+                        universal::replace(self, &mut rules, &mut buffer, options);
+                    }
+                }
+            }
         }
-        let mut kerned = false;
-        let gpos = self.table(b"GPOS");
-        if let Some(table) = gpos {
-            kerned = Layout::new(table, true).position(&mut buffer, options);
-        }
-        if options.kerning
-            && !kerned
-            && let Some(table) = self.table(b"kern")
-        {
-            kern::apply(table, &mut buffer);
-        }
-        self.place_marks(&mut buffer, gpos.is_none(), options.right_to_left);
+        // The marks of Hebrew only fit if the font knows about the script.
+        let has_places = self.table(b"GPOS").is_some()
+            && (engine != Engine::Hebrew || places.script == Some(*b"hebr"));
+        self.place(
+            &mut buffer,
+            engine,
+            options,
+            has_places.then_some(&mut places),
+        );
         let glyphs = buffer.glyphs.iter().zip(&buffer.positions);
-        glyphs
+        let mut placed: Vec<Placed> = glyphs
             .map(|(glyph, position)| Placed {
-                glyph: (glyph.space.is_none() && !glyph.hidden).then_some(glyph.id),
+                glyph: (glyph.space.is_none() && glyph.hidden == Hidden::No).then_some(glyph.id),
                 cluster: glyph.cluster,
                 advance: position.advance,
                 x: position.x,
                 y: position.y,
             })
-            .collect()
+            .collect();
+        if turns {
+            placed.reverse();
+        }
+        placed
     }
 
     /// The glyphs before any rules are applied.
     fn glyphs(
         &self,
-        before: &[char],
-        text: &[char],
-        after: &[char],
+        mut glyphs: Vec<Glyph>,
+        engine: Engine,
         options: Options,
+        is_mirrored: bool,
+        [rules, places]: [&Layout; 2],
     ) -> Vec<Glyph> {
-        let forms = forms(before, text, after);
-        let mut glyphs: Vec<Glyph> = Vec::with_capacity(text.len());
-        let mut start = 0;
-        for cluster in text.chunk_by(|_, next| unicode::is_mark(*next)) {
-            let mut letters: Vec<(char, Option<Form>)> = cluster
-                .iter()
-                .copied()
-                .zip(forms[start..].iter().copied())
-                .collect();
-            if letters.len() > 1 {
-                self.normalize(&mut letters);
-            }
-            for (c, form) in letters {
-                let separates = c == '\u{200c}';
-                if unicode::is_invisible(c) && !separates {
-                    continue;
+        match engine {
+            Engine::Indic | Engine::Universal => characters::separate_vowels(&mut glyphs),
+            Engine::Thai => {
+                thai::split_vowels(&mut glyphs);
+                if rules.script != Some(*b"thai") {
+                    self.choose_thai_shapes(&mut glyphs);
                 }
-                let mirrored = unicode::mirrored(c).filter(|_| options.right_to_left);
-                let id = mirrored
-                    .and_then(|c| self.glyph(c))
-                    .or_else(|| self.glyph(c));
-                let is_mark = unicode::is_mark(c);
-                glyphs.push(Glyph {
-                    id: id.unwrap_or(0),
-                    cluster: start,
-                    form,
-                    space: if id.is_none() { space_width(c) } else { None },
-                    hidden: separates,
-                    kind: if is_mark { Kind::Mark } else { Kind::Base },
-                    mark_class: 0,
-                    ligature: 0,
-                    component: 0,
-                });
             }
-            start += cluster.len();
+            Engine::Hangul => glyphs = self.join_hangul(glyphs),
+            _ => {}
+        }
+        characters::mark_fractions(&mut glyphs, options.right_to_left);
+        if is_mirrored {
+            for glyph in &mut glyphs {
+                let mirrored = unicode::mirrored(glyph.c);
+                match mirrored.filter(|c| self.glyph(*c).is_some()) {
+                    Some(c) => glyph.become_character(c),
+                    None => glyph.features |= table::bit(b"rtlm"),
+                }
+            }
+        }
+        let mut glyphs = self.normalize(glyphs, engine, places.has(b"mark"));
+        for glyph in &mut glyphs {
+            let id = self.glyph(glyph.c).or_else(|| {
+                glyph.space = self.space_width(glyph.c);
+                match glyph.c {
+                    _ if glyph.space.is_some() => self.glyph(' '),
+                    // The one that does not allow a line to break.
+                    '\u{2011}' => self.glyph('\u{2010}'),
+                    _ => None,
+                }
+            });
+            glyph.id = id.unwrap_or(0);
         }
         glyphs
     }
 
-    /// Brings the marks of a letter into the order that fonts expect, and
-    /// uses single characters for letters with marks if the font has them.
-    fn normalize(&self, letters: &mut Vec<(char, Option<Form>)>) {
-        let mut i = 0;
-        while i < letters.len() {
-            // Each step makes the letter simpler, so this ends.
-            match unicode::decomposed(letters[i].0) {
-                Some((letter, mark)) if [letter, mark].iter().all(|c| self.glyph(*c).is_some()) => {
-                    letters[i].0 = letter;
-                    letters.insert(i + 1, (mark, None));
-                }
-                _ => i += 1,
+    /// Finds out where the glyphs go.
+    fn place(
+        &self,
+        buffer: &mut Buffer,
+        engine: Engine,
+        options: Options,
+        rules: Option<&mut Layout>,
+    ) {
+        for glyph in &buffer.glyphs {
+            let advance = glyph.space.unwrap_or_else(|| self.advance(glyph.id));
+            buffer.positions.push(Position::new(advance));
+        }
+        // Without rules, marks hang over the letter before them.
+        let shifts = rules.is_none() && !options.right_to_left;
+        if matches!(engine, Engine::Myanmar | Engine::Universal) {
+            marks::remove_widths(buffer, shifts);
+        }
+        let is_placed = rules.is_some();
+        let mut is_kerned = false;
+        if let Some(rules) = rules {
+            rules.position(buffer, options);
+            is_kerned = rules.has(b"kern");
+        }
+        if options.kerning
+            && !is_kerned
+            && let Some(table) = self.table(b"kern")
+        {
+            kern::apply(table, buffer, options.right_to_left);
+        }
+        if matches!(
+            engine,
+            Engine::Plain | Engine::Arabic | Engine::Hebrew | Engine::Thai
+        ) {
+            marks::remove_widths(buffer, shifts);
+        }
+        for (glyph, position) in buffer.glyphs.iter().zip(&mut buffer.positions) {
+            if glyph.hidden != Hidden::No {
+                *position = Position::default();
             }
         }
-        for marks in letters.chunk_by_mut(|(a, _), (b, _)| {
-            unicode::mark_order(*a) != 0 && unicode::mark_order(*b) != 0
-        }) {
-            marks.sort_by_key(|(c, _)| unicode::mark_order(*c));
-        }
-        let mut last_order = 0;
-        let mut i = 1;
-        while i < letters.len() {
-            let order = unicode::mark_order(letters[i].0);
-            // A mark cannot go past another one of its kind.
-            let is_free = i == 1 || (last_order != 0 && last_order < order);
-            let whole = unicode::composed(letters[0].0, letters[i].0)
-                .filter(|whole| is_free && self.glyph(*whole).is_some());
-            if let Some(whole) = whole {
-                letters[0].0 = whole;
-                letters.remove(i);
-            } else {
-                last_order = order;
-                i += 1;
-            }
+        gpos::follow(&mut buffer.positions, options.right_to_left);
+        if !is_placed && matches!(engine, Engine::Plain | Engine::Arabic | Engine::Hebrew) {
+            self.place_marks(buffer, options.right_to_left);
         }
     }
 
-    /// Gives marks no width, and moves them to where their letter is.
-    fn place_marks(&self, buffer: &mut Buffer, without_rules: bool, right_to_left: bool) {
-        for i in 0..buffer.glyphs.len() {
-            if buffer.glyphs[i].kind != Kind::Mark {
-                continue;
-            }
-            let advance = std::mem::take(&mut buffer.positions[i].advance);
-            if !without_rules {
-                continue;
-            }
-            // Without any help from the font, the middle is the best guess.
-            let base = (0..i)
-                .rev()
-                .find(|base| buffer.glyphs[*base].kind != Kind::Mark);
-            let middle = |i: usize| {
-                let bounds = self.outline(buffer.glyphs[i].id).bounds?;
-                Some(f64::midpoint(bounds.min.x, bounds.max.x))
-            };
-            let position = match base.and_then(|base| Some((middle(base)?, base))) {
-                Some((base_middle, base)) if advance > 0.0 => {
-                    let start = if right_to_left {
-                        0.0
-                    } else {
-                        -buffer.positions[base].advance
-                    };
-                    middle(i).map(|middle| start + base_middle - middle)
-                }
-                _ => None,
-            };
-            if let Some(x) = position {
-                buffer.positions[i].x = x;
-            }
-        }
-        gpos::follow(&mut buffer.positions, right_to_left);
-    }
-}
-
-/// How wide a special space is, compared to the font size.
-fn space_width(c: char) -> Option<f64> {
-    Some(match c {
-        '\u{2001}' | '\u{2003}' | '\u{3000}' => 1.0,
-        '\u{2000}' | '\u{2002}' | '\u{2007}' => 1.0 / 2.0,
-        '\u{2004}' => 1.0 / 3.0,
-        '\u{a0}' | '\u{2005}' | '\u{2008}' => 1.0 / 4.0,
-        '\u{205f}' => 4.0 / 18.0,
-        '\u{2009}' => 1.0 / 5.0,
-        '\u{2006}' | '\u{202f}' => 1.0 / 6.0,
-        '\u{200a}' => 1.0 / 16.0,
-        _ => return None,
-    })
-}
-
-/// Finds out how each letter connects to those around it.
-fn forms(before: &[char], text: &[char], after: &[char]) -> Vec<Option<Form>> {
-    let visible = |c: &char| unicode::joining(*c) != Joining::Transparent;
-    let connects_on = |c: char| {
-        let joining = unicode::joining(c);
-        matches!(joining, Joining::Dual | Joining::Left | Joining::Causing)
-    };
-    let connects_back = |c: char| {
-        let joining = unicode::joining(c);
-        matches!(joining, Joining::Dual | Joining::Right | Joining::Causing)
-    };
-    let mut forms = vec![None; text.len()];
-    let mut last = before.iter().copied().rfind(visible);
-    // The latest letter, whose form depends on what comes next.
-    let mut open: Option<usize> = None;
-    let next = after.iter().copied().find(visible);
-    let letters = text.iter().copied().enumerate();
-    let letters = letters.map(|(i, c)| (Some(i), c));
-    for (i, c) in letters.chain(next.map(|c| (None, c))) {
-        if !visible(&c) {
-            continue;
-        }
-        let connected = last.is_some_and(connects_on) && connects_back(c);
-        if let Some(open) = open.take().filter(|_| connected) {
-            forms[open] = Some(match forms[open] {
-                Some(Form::Final) => Form::Medial,
-                _ => Form::Initial,
-            });
-        }
-        last = Some(c);
-        if let Some(i) = i {
-            let joining = unicode::joining(c);
-            if matches!(joining, Joining::Dual | Joining::Right | Joining::Left) {
-                forms[i] = Some(if connected {
-                    Form::Final
-                } else {
-                    Form::Isolated
-                });
-            }
-            open = matches!(joining, Joining::Dual | Joining::Left).then_some(i);
-        }
-    }
-    forms
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn letters_connect() {
-        use Form::{Final, Initial, Isolated, Medial};
-        let forms = |before: &str, text: &str, after: &str| {
-            let chars = |s: &str| s.chars().collect::<Vec<char>>();
-            super::forms(&chars(before), &chars(text), &chars(after))
-        };
-        // Beh connects on both sides, alef only to what is before it.
-        assert_eq!(forms("", "\u{628}", ""), [Some(Isolated)]);
-        assert_eq!(
-            forms("", "\u{628}\u{628}\u{627}\u{628}", ""),
-            [Some(Initial), Some(Medial), Some(Final), Some(Isolated)]
-        );
-        // Marks do not get in the way.
-        assert_eq!(
-            forms("", "\u{628}\u{64e}\u{628} a", ""),
-            [Some(Initial), None, Some(Final), None, None]
-        );
-        assert_eq!(forms("\u{628}", "\u{628}", "\u{628}"), [Some(Medial)]);
-        // Characters that connect, or prevent it.
-        assert_eq!(forms("", "\u{628}\u{200d}", ""), [Some(Initial), None]);
-        assert_eq!(
-            forms("", "\u{628}\u{200c}\u{628}", ""),
-            [Some(Isolated), None, Some(Isolated)]
-        );
+    /// How wide a special space is that the font does not have.
+    fn space_width(&self, c: char) -> Option<f64> {
+        let size = self.units_per_em;
+        let width_of = |c| self.glyph(c).map(|id| self.advance(id));
+        let space = width_of(' ').unwrap_or(size / 4.0);
+        Some(match c {
+            ' ' | '\u{a0}' => width_of(' ')?,
+            '\u{2001}' | '\u{2003}' | '\u{3000}' => size,
+            '\u{2000}' | '\u{2002}' => size / 2.0,
+            '\u{2004}' => size / 3.0,
+            '\u{2005}' => size / 4.0,
+            '\u{2009}' => size / 5.0,
+            '\u{2006}' => size / 6.0,
+            '\u{200a}' => size / 16.0,
+            '\u{205f}' => size * 4.0 / 18.0,
+            // As wide as a digit, and as a full stop.
+            '\u{2007}' => ('0'..='9').find_map(width_of).unwrap_or(space),
+            '\u{2008}' => width_of('.').or_else(|| width_of(',')).unwrap_or(space),
+            '\u{202f}' => space / 2.0,
+            _ => return None,
+        })
     }
 }

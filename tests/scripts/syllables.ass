@@ -1,0 +1,33 @@
+[Script Info]
+; Moments: 500
+; A cold wind comes from the north, in scripts with syllables and with marks.
+; The fonts are the ones of the Debian package `fonts-noto-core`.
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Noto Sans Devanagari,40,&H00FFFFFF,&H000000FF,&H00203040,&H80000000,0,0,0,0,100,100,0,0,1,2,2,5,30,30,30,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(330,50)\fnNoto Sans Devanagari}उत्तर से ठंडी हवा आ रही है, क्षितिज पर बर्फ़ ३४५
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(950,50)\fnNoto Sans Bengali}উত্তর থেকে ঠান্ডা বাতাস আসছে, বর্ষার সূর্য
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(330,128)\fnNoto Sans Tamil}வடக்கிலிருந்து குளிர்ந்த காற்று வீசுகிறது
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(950,128)\fnNoto Sans Telugu}ఉత్తరం నుండి చల్లని గాలి వీస్తోంది
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(330,206)\fnNoto Sans Malayalam}വടക്കുനിന്ന് തണുത്ത കാറ്റ് വീശുന്നു
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(950,206)\fnNoto Sans Khmer}ខ្យល់ត្រជាក់មកពីទិសខាងជើង
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(330,284)\fnNoto Sans Myanmar}မြောက်ဘက်မှ လေအေး တိုက်ခတ်နေသည်
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(950,284)\fnNoto Sans Thai}ลมหนาวพัดมาจากทิศเหนือ น้ำแข็ง
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(330,362)\fnNoto Sans Lao}ລົມໜາວພັດມາຈາກທິດເໜືອ ນ້ຳ
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(950,362)\fnNoto Sans Sinhala}උතුරෙන් සීතල සුළඟක් හමයි, ක්‍ෂණික
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(330,440)\fnNoto Serif Tibetan}བྱང་ནས་གྲང་མོའི་རླུང་ཡོང་གི་འདུག
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(950,440)\fnNoto Sans Javanese}ꦲꦔꦶꦤ꧀ꦲꦢꦼꦩ꧀ꦱꦏꦭꦺꦴꦂ
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(330,518)\fnNoto Sans Hebrew}רוּחַ קָרָה בָּאָה מִצָּפוֹן
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(950,518)\fnNoto Naskh Arabic}رِيحٌ بَارِدَةٌ تَأْتِي مِنَ الشَّمَالِ
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(330,596)\fnNoto Nastaliq Urdu}شمال سے ٹھنڈی ہوا آ رہی ہے
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(950,596)\fnNoto Sans Syriac}ܪܘܚܐ ܩܪܝܪܬܐ ܡܢ ܓܪܒܝܐ
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(330,674)\fnNoto Sans Mongolian}ᠬᠤᠢᠲᠤ ᠵᠦᠭ ᠡᠴᠡ ᠬᠦᠢᠲᠡᠨ ᠰᠠᠯᠬᠢ
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(950,674)\fnNoto Sans Devanagari}{\k30\1c&H00FFFF&}उ{\k30}त्त{\k40}र {\fsp6\1c&HFFC0A0&}क्षितिज {\i1}बर्फ़ {\frz-8}ठंडी

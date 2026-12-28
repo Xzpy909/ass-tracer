@@ -1,13 +1,14 @@
 //! What the tables `GSUB` and `GPOS` have in common.
 
+use std::ops::Range;
+
 use super::gpos::Position;
-use super::{Glyph, Kind, Options};
-use crate::font::partition;
+use super::lookup::{Lookup, Lookups, Subtable};
+use super::{Glyph, Hidden, Kind};
 use crate::font::reader::{slice, u16_at, u32_at};
+use crate::font::{compare_range, search};
 
 /// Limits for broken or hostile fonts.
-const MAX_SUBTABLES: usize = 256;
-const MAX_LOOKUPS: usize = 512;
 const MAX_STEPS: u32 = 1_000_000;
 const MAX_DEPTH: u8 = 16;
 /// The longest sequence that a rule can look for.
@@ -21,22 +22,29 @@ pub(super) fn part(table: &[u8], position: usize) -> Option<&[u8]> {
     table.get(offset..).filter(|_| offset != 0)
 }
 
+/// A range of glyphs in a list of them: the first, the last, and a number.
+pub(super) fn range(list: &[u8], i: usize) -> Option<(u16, u16, u16)> {
+    let range = slice(list, 4 + 6 * i, 6)?;
+    Some((u16_at(range, 0)?, u16_at(range, 2)?, u16_at(range, 4)?))
+}
+
+/// Finds the range with a glyph. Returns where it starts, and its number.
+fn in_ranges(list: &[u8], count: usize, glyph: u16) -> Option<(u16, u16)> {
+    let i = search(count, |i| {
+        let (first, last, _) = range(list, i)?;
+        Some(compare_range(&(first..=last), &glyph))
+    })?;
+    range(list, i).map(|(first, _, number)| (first, number))
+}
+
 /// The position of a glyph in a coverage table.
 pub(super) fn coverage(table: &[u8], glyph: u16) -> Option<usize> {
     let count = usize::from(u16_at(table, 2)?);
     match u16_at(table, 0)? {
-        1 => {
-            let value = |i: usize| u16_at(table, 4 + 2 * i);
-            let i = partition(count, |i| value(i).is_some_and(|v| v < glyph));
-            (i < count && value(i)? == glyph).then_some(i)
-        }
+        1 => search(count, |i| Some(u16_at(table, 4 + 2 * i)?.cmp(&glyph))),
         2 => {
-            let i = partition(count, |i| {
-                u16_at(table, 4 + 6 * i + 2).is_some_and(|end| end < glyph)
-            });
-            let range = slice(table, 4 + 6 * i, 6).filter(|_| i < count)?;
-            let index = glyph.checked_sub(u16_at(range, 0)?)?;
-            Some(usize::from(u16_at(range, 4)?) + usize::from(index))
+            let (start, first) = in_ranges(table, count, glyph)?;
+            Some(usize::from(first) + usize::from(glyph - start))
         }
         _ => None,
     }
@@ -52,11 +60,7 @@ pub(super) fn class(table: &[u8], glyph: u16) -> u16 {
         }
         2 => {
             let count = usize::from(u16_at(table, 2)?);
-            let i = partition(count, |i| {
-                u16_at(table, 4 + 6 * i + 2).is_some_and(|end| end < glyph)
-            });
-            let range = slice(table, 4 + 6 * i, 6).filter(|_| i < count)?;
-            (u16_at(range, 0)? <= glyph).then(|| u16_at(range, 4))?
+            in_ranges(table, count, glyph).map(|(_, class)| class)
         }
         _ => None,
     };
@@ -81,6 +85,19 @@ impl<'a> Gdef<'a> {
         }
     }
 
+    /// Finds out what a glyph is. The guess is for fonts that do not say it.
+    fn classify(&self, glyph: &mut Glyph, guess: Kind) {
+        glyph.kind = match self.kinds.map(|table| class(table, glyph.id)) {
+            None => guess,
+            Some(1) => Kind::Base,
+            Some(2) => Kind::Ligature,
+            Some(3) => Kind::Mark,
+            Some(_) => Kind::Other,
+        };
+        let classes = self.mark_classes;
+        glyph.mark_class = classes.map_or(0, |table| class(table, glyph.id));
+    }
+
     /// Whether a glyph is in one of the numbered sets of marks.
     fn is_in_set(&self, set: u16, glyph: u16) -> bool {
         let find = || {
@@ -91,6 +108,43 @@ impl<'a> Gdef<'a> {
         };
         find().is_some()
     }
+}
+
+/// Features that are not for every glyph. Each has a bit in
+/// [`Glyph::features`].
+const SELECTIVE: [&[u8; 4]; 21] = [
+    b"isol", b"init", b"medi", b"med2", b"fina", b"fin2", b"fin3", b"rtlm", b"rphf", b"pref",
+    b"blwf", b"abvf", b"half", b"pstf", b"cfar", b"ljmo", b"vjmo", b"tjmo", b"numr", b"dnom",
+    b"frac",
+];
+
+/// The bit that all glyphs have.
+pub(super) const ALWAYS: u32 = 1 << 31;
+
+/// The bit of a feature that is not for every glyph.
+pub(super) fn bit(tag: &[u8; 4]) -> u32 {
+    let index = SELECTIVE.iter().position(|other| *other == tag);
+    index.map_or(ALWAYS, |index| 1 << index)
+}
+
+// How the rules of a feature are applied, as bits.
+
+/// They stay inside of a syllable.
+pub(super) const SYLLABLE: u8 = 1;
+/// The zero width joiner is not skipped.
+pub(super) const JOINER: u8 = 2;
+/// Nor is the zero width non-joiner, not even around what is replaced.
+pub(super) const NON_JOINER: u8 = 4;
+/// Only for glyphs that have the bit of the feature.
+pub(super) const MARKED: u8 = 8;
+/// If there is a choice, a different one is made each time.
+pub(super) const RANDOM: u8 = 16;
+
+/// What a lookup is used for.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Scope {
+    pub(super) features: u32,
+    pub(super) flags: u8,
 }
 
 /// The text that is being worked on.
@@ -113,9 +167,8 @@ impl<'a> Buffer<'a> {
             gdef,
             ligatures: 0,
         };
-        for i in 0..buffer.glyphs.len() {
-            let (id, kind) = (buffer.glyphs[i].id, buffer.glyphs[i].kind);
-            buffer.replace(i, id, kind);
+        for glyph in &mut buffer.glyphs {
+            buffer.gdef.classify(glyph, glyph.kind);
         }
         buffer
     }
@@ -129,67 +182,199 @@ impl<'a> Buffer<'a> {
     pub(super) fn replace(&mut self, i: usize, id: u16, kind: Kind) {
         let glyph = &mut self.glyphs[i];
         glyph.id = id;
-        glyph.kind = match self.gdef.kinds.map(|table| class(table, id)) {
-            None => kind,
-            Some(1) => Kind::Base,
-            Some(2) => Kind::Ligature,
-            Some(3) => Kind::Mark,
-            Some(_) => Kind::Other,
-        };
-        let classes = self.gdef.mark_classes;
-        glyph.mark_class = classes.map_or(0, |table| class(table, id));
+        glyph.is_replaced = true;
+        glyph.hidden = Hidden::No;
+        glyph.space = None;
+        self.gdef.classify(glyph, kind);
     }
 
-    /// Whether a rule skips a glyph.
-    pub(super) fn is_ignored(&self, i: usize, lookup: &Lookup) -> bool {
+    /// Makes one letter of the glyphs in a range, and of all that belong to
+    /// the same letters as those.
+    pub(super) fn merge_clusters(&mut self, range: Range<usize>) {
+        let glyphs = &mut self.glyphs;
+        let clusters = glyphs[range.clone()].iter().map(|glyph| glyph.cluster);
+        let Some(cluster) = clusters.min() else {
+            return;
+        };
+        let (mut start, mut end) = (range.start, range.end);
+        while end < glyphs.len() && glyphs[end].cluster == glyphs[end - 1].cluster {
+            end += 1;
+        }
+        while start > 0 && glyphs[start - 1].cluster == glyphs[start].cluster {
+            start -= 1;
+        }
+        for glyph in &mut glyphs[start..end] {
+            glyph.cluster = cluster;
+        }
+    }
+
+    /// Moves a glyph to another place, which makes one letter of all that is
+    /// in between.
+    pub(super) fn move_glyph(&mut self, from: usize, to: usize) {
+        self.merge_clusters(from.min(to)..from.max(to) + 1);
+        if from < to {
+            self.glyphs[from..=to].rotate_left(1);
+        } else {
+            self.glyphs[to..=from].rotate_right(1);
+        }
+    }
+
+    /// Whether a rule skips a glyph because of what the font says about it.
+    pub(super) fn is_ignored(&self, i: usize, filter: Filter) -> bool {
         let glyph = &self.glyphs[i];
-        let flags = lookup.flags;
+        let flags = filter.flags;
         match glyph.kind {
             Kind::Other => false,
             Kind::Base => flags & 2 != 0,
             Kind::Ligature => flags & 4 != 0,
             Kind::Mark if flags & 8 != 0 => true,
-            Kind::Mark if flags & 0x10 != 0 => !self.gdef.is_in_set(lookup.mark_set, glyph.id),
+            Kind::Mark if flags & 0x10 != 0 => !self.gdef.is_in_set(filter.mark_set, glyph.id),
             Kind::Mark => flags >> 8 != 0 && flags >> 8 != glyph.mark_class,
         }
     }
 
-    pub(super) fn next(&self, i: usize, lookup: &Lookup) -> Option<usize> {
-        (i + 1..self.glyphs.len()).find(|i| !self.is_ignored(*i, lookup))
+    pub(super) fn next(&self, i: usize, filter: Filter) -> Option<usize> {
+        (i + 1..self.glyphs.len()).find(|i| self.is_seen(*i, filter))
     }
 
-    pub(super) fn previous(&self, i: usize, lookup: &Lookup) -> Option<usize> {
-        (0..i).rev().find(|i| !self.is_ignored(*i, lookup))
+    pub(super) fn previous(&self, i: usize, filter: Filter) -> Option<usize> {
+        (0..i).rev().find(|i| self.is_seen(*i, filter))
+    }
+
+    pub(super) fn is_seen(&self, i: usize, filter: Filter) -> bool {
+        !self.is_ignored(i, filter) && !filter.passes(self.glyphs[i].hidden, false)
+    }
+
+    /// Whether one rule can be about two glyphs. It cannot if they are marks
+    /// on different letters of a ligature, except where the ligature itself
+    /// is skipped.
+    fn belong_together(&self, first: usize, other: usize, filter: Filter) -> bool {
+        let part = |i: usize| (self.glyphs[i].ligature, self.glyphs[i].component);
+        let (a, b) = (part(first), part(other));
+        if a.0 == 0 || a.1 == 0 {
+            return b.0 == 0 || b.1 == 0 || b.0 == a.0;
+        }
+        let mut same = (0..first).rev().take_while(|i| part(*i).0 == a.0);
+        a == b
+            || same
+                .find(|i| part(*i).1 == 0)
+                .is_some_and(|i| self.is_ignored(i, filter))
     }
 }
 
-/// A list of rules that are tried one after the other.
-pub(super) struct Lookup<'a> {
+/// Which glyphs the rules of a lookup skip.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Filter {
     pub(super) flags: u16,
     mark_set: u16,
-    /// The kind of rule, and where it is.
-    subtables: Vec<(u16, &'a [u8])>,
+    scope: Scope,
+    is_gpos: bool,
 }
 
-/// One of the two tables.
+impl Filter {
+    /// The same, but with all glyphs that are not marks, and only the marks
+    /// that the rules do not skip.
+    pub(super) fn for_marks(self) -> Self {
+        Self {
+            flags: self.flags & !0b1110,
+            ..self
+        }
+    }
+
+    fn across_syllables(mut self) -> Self {
+        self.scope.flags &= !SYLLABLE;
+        self
+    }
+
+    pub(super) fn is_random(self) -> bool {
+        self.scope.flags & RANDOM != 0
+    }
+
+    /// Whether a character that cannot be seen is skipped if it does not fit.
+    pub(super) fn passes(self, hidden: Hidden, is_context: bool) -> bool {
+        let flags = self.scope.flags;
+        match hidden {
+            Hidden::No | Hidden::Kept => false,
+            Hidden::Yes => true,
+            Hidden::Joiner => is_context || flags & JOINER == 0,
+            Hidden::NonJoiner => self.is_gpos || (is_context && flags & NON_JOINER == 0),
+        }
+    }
+}
+
+/// One of the two tables, for one script.
 pub(super) struct Layout<'a> {
     table: &'a [u8],
+    lookups: &'a Lookups,
     is_gpos: bool,
     pub(super) right_to_left: bool,
+    /// The name of the script for which the font has rules.
+    pub(super) script: Option<[u8; 4]>,
+    /// The features for it: their names and where they are.
+    features: Vec<([u8; 4], &'a [u8])>,
+    /// How long the text was before the current lookup.
+    length: usize,
     steps: u32,
+    random: u32,
 }
 
 /// Compares a glyph with a number in a rule.
 type Matcher<'a> = &'a dyn Fn(u16, u16) -> bool;
 
+/// A rule for a sequence of glyphs. The first one is known already.
+struct Sequence<'a> {
+    before: Numbers<'a>,
+    input: Numbers<'a>,
+    after: Numbers<'a>,
+    /// Which lookups to apply at which places, and how many there are.
+    actions: &'a [u8],
+    count: usize,
+}
+
+impl<'a> Sequence<'a> {
+    /// The length of the input can include glyphs that are not in the list.
+    fn read(table: &'a [u8], start: usize, is_chained: bool, missing: usize) -> Option<Self> {
+        let (before, input, after, at) = if is_chained {
+            let (before, at) = counted(table, start, 0)?;
+            let (input, at) = counted(table, at, missing)?;
+            let (after, at) = counted(table, at, 0)?;
+            (before, input, after, at)
+        } else {
+            let count = usize::from(u16_at(table, start)?).checked_sub(missing)?;
+            let input = Numbers::read(table, start + 4, count)?;
+            (Numbers::default(), input, Numbers::default(), start + 2)
+        };
+        let skipped = if is_chained { 0 } else { 2 * input.0.len() };
+        Some(Self {
+            before,
+            input,
+            after,
+            actions: table.get(at + 2 + skipped..)?,
+            count: usize::from(u16_at(table, at)?),
+        })
+    }
+}
+
 impl<'a> Layout<'a> {
-    pub(super) fn new(table: &'a [u8], is_gpos: bool) -> Self {
-        Self {
+    pub(super) fn new(
+        table: &'a [u8],
+        lookups: &'a Lookups,
+        is_gpos: bool,
+        script: [u8; 4],
+    ) -> Self {
+        let mut layout = Self {
             table,
+            lookups,
             is_gpos,
             right_to_left: false,
+            script: None,
+            features: Vec::new(),
+            length: 0,
             steps: 0,
-        }
+            random: 1,
+        };
+        let _ = layout.find_features(script);
+        layout
     }
 
     /// Counts what is done, so that it ends at some point.
@@ -198,12 +383,13 @@ impl<'a> Layout<'a> {
         (self.steps <= MAX_STEPS).then_some(())
     }
 
-    /// The features for a script: their names and where they are.
-    pub(super) fn features(&self, options: Options) -> Vec<([u8; 4], &'a [u8])> {
-        self.find_features(options).unwrap_or_default()
+    /// A number that is hard to guess, but always the same for the same text.
+    pub(super) fn random(&mut self) -> u32 {
+        self.random = self.random.wrapping_mul(48271) % 0x7fff_ffff;
+        self.random
     }
 
-    fn find_features(&self, options: Options) -> Option<Vec<([u8; 4], &'a [u8])>> {
+    fn find_features(&mut self, script: [u8; 4]) -> Option<()> {
         let find = |table: &'a [u8], first: usize, count: usize, tag: [u8; 4]| {
             (0..count).find_map(|i| {
                 let record = slice(table, first + 6 * i, 6)?;
@@ -212,86 +398,111 @@ impl<'a> Layout<'a> {
         };
         let scripts = part(self.table, 4)?;
         let count = usize::from(u16_at(scripts, 0)?);
-        let (tag, language) = tags(options.script);
-        let script = [tag, *b"DFLT", *b"dflt", *b"latn"]
+        let names = tags(script);
+        let others = [*b"DFLT", *b"dflt", *b"latn"];
+        let (tag, table) = names
             .into_iter()
-            .find_map(|tag| find(scripts, 2, count, tag))?;
-        let languages = usize::from(u16_at(script, 2)?);
-        let system = language
-            .and_then(|tag| find(script, 4, languages, tag))
-            .or_else(|| part(script, 0))?;
+            .chain(others)
+            .find_map(|tag| Some((tag, find(scripts, 2, count, tag)?)))?;
+        self.script = Some(tag);
+        let languages = usize::from(u16_at(table, 2)?);
+        let system = language(script)
+            .and_then(|tag| find(table, 4, languages, tag))
+            .or_else(|| part(table, 0))?;
         let all = part(self.table, 6)?;
         let feature = |index: u16| {
             let record = 2 + 6 * usize::from(index);
             let tag = slice(all, record, 4)?.try_into().ok()?;
             Some((tag, part(all, record + 4)?))
         };
-        let mut features = Vec::new();
         // One feature can be required, whatever its name is.
         if let Some(index) = u16_at(system, 2).filter(|index| *index != 0xffff)
             && let Some((_, table)) = feature(index)
         {
-            features.push((*b"rlig", table));
+            self.features.push((*b"rlig", table));
         }
-        let count = usize::from(u16_at(system, 4)?).min(MAX_LOOKUPS);
+        let count = usize::from(u16_at(system, 4)?);
         let indices = (0..count).map_while(|i| u16_at(system, 6 + 2 * i));
-        features.extend(indices.filter_map(feature));
-        Some(features)
+        self.features.extend(indices.filter_map(feature));
+        Some(())
     }
 
-    /// The numbers of the lookups of some features, in order.
-    pub(super) fn lookups(
-        features: &[([u8; 4], &[u8])],
-        is_wanted: impl Fn(&[u8; 4]) -> bool,
-    ) -> Vec<u16> {
-        let mut lookups = Vec::new();
-        for (_, table) in features.iter().filter(|(tag, _)| is_wanted(tag)) {
+    pub(super) fn has(&self, tag: &[u8; 4]) -> bool {
+        self.features.iter().any(|(other, _)| other == tag)
+    }
+
+    /// The numbers of the lookups of a feature.
+    pub(super) fn lookups(&self, tag: &[u8; 4]) -> impl Iterator<Item = u16> {
+        let features = self.features.iter().filter(move |(other, _)| other == tag);
+        features.flat_map(|(_, table)| {
             let count = usize::from(u16_at(table, 2).unwrap_or(0));
-            let numbers = (0..count).map_while(|i| u16_at(table, 4 + 2 * i));
-            lookups.extend(numbers.take(MAX_LOOKUPS));
-        }
-        lookups.sort_unstable();
-        lookups.dedup();
-        lookups
-    }
-
-    pub(super) fn lookup(&self, index: u16) -> Option<Lookup<'a>> {
-        let list = part(self.table, 8)?;
-        let table = part(list, 2 + 2 * usize::from(index)).filter(|_| {
-            // The number of lookups comes first.
-            u16_at(list, 0).is_some_and(|count| index < count)
-        })?;
-        let kind = u16_at(table, 0)?;
-        let flags = u16_at(table, 2)?;
-        let count = usize::from(u16_at(table, 4)?);
-        let extension = if self.is_gpos { 9 } else { 7 };
-        let subtable = |i: usize| {
-            let subtable = part(table, 6 + 2 * i)?;
-            if kind == extension {
-                let offset = u32_at(subtable, 4)? as usize;
-                return Some((u16_at(subtable, 2)?, subtable.get(offset..)?));
-            }
-            Some((kind, subtable))
-        };
-        Some(Lookup {
-            flags,
-            mark_set: u16_at(table, 6 + 2 * count).unwrap_or(0),
-            subtables: (0..count.min(MAX_SUBTABLES)).filter_map(subtable).collect(),
+            (0..count).map_while(|i| u16_at(table, 4 + 2 * i))
         })
     }
 
-    /// Applies a lookup everywhere. The condition can leave out glyphs.
-    pub(super) fn apply(
-        &mut self,
-        index: u16,
-        buffer: &mut Buffer,
-        condition: impl Fn(&Glyph) -> bool,
-    ) -> Option<()> {
+    fn lookup(&self, index: u16) -> Option<&'a Lookup> {
+        self.lookups.get(self.table, self.is_gpos, index)
+    }
+
+    /// Applies the rules of some features together, in the order in which the
+    /// font has them. The features come with bits for how that is done.
+    pub(super) fn stage(&mut self, buffer: &mut Buffer, features: &[(u8, &[&[u8; 4]])]) {
+        let mut found: Vec<(u16, Scope)> = Vec::new();
+        for (flags, tags) in features {
+            for tag in *tags {
+                let is_marked = flags & MARKED != 0;
+                let scope = Scope {
+                    features: if is_marked { bit(tag) } else { ALWAYS },
+                    flags: *flags,
+                };
+                found.extend(self.lookups(tag).map(|lookup| (lookup, scope)));
+            }
+        }
+        found.sort_by_key(|(index, _)| *index);
+        // The same rules can be used by several features.
+        found.dedup_by(|(other, more), (index, scope)| {
+            let is_same = other == index;
+            if is_same {
+                scope.features |= more.features;
+                scope.flags |= more.flags & (JOINER | NON_JOINER);
+            }
+            is_same
+        });
+        for (index, scope) in found {
+            let _ = self.apply(index, buffer, scope);
+        }
+    }
+
+    /// What a lookup skips when it is used for some of the glyphs.
+    fn filter(&self, lookup: &Lookup, scope: Scope) -> Filter {
+        Filter {
+            flags: lookup.flags,
+            mark_set: lookup.mark_set,
+            scope,
+            is_gpos: self.is_gpos,
+        }
+    }
+
+    /// Applies a lookup everywhere.
+    fn apply(&mut self, index: u16, buffer: &mut Buffer, scope: Scope) -> Option<()> {
         let lookup = self.lookup(index)?;
-        if !self.is_gpos && lookup.subtables.first().is_some_and(|(kind, _)| *kind == 8) {
+        let filter = self.filter(lookup, scope);
+        self.length = buffer.glyphs.len();
+        let is_wanted = |buffer: &Buffer, i: usize| {
+            let glyph = &buffer.glyphs[i];
+            lookup.starts.may_have(glyph.id)
+                && glyph.features & scope.features != 0
+                && !buffer.is_ignored(i, filter)
+        };
+        if !self.is_gpos
+            && lookup
+                .subtables
+                .first()
+                .is_some_and(|first| first.kind == 8)
+        {
             for i in (0..buffer.glyphs.len()).rev() {
-                if condition(&buffer.glyphs[i]) && !buffer.is_ignored(i, &lookup) {
-                    self.apply_at(&lookup, buffer, i, 0)?;
+                if is_wanted(buffer, i) {
+                    self.apply_at(lookup, filter, buffer, i, 0)?;
                 }
             }
             return Some(());
@@ -299,8 +510,8 @@ impl<'a> Layout<'a> {
         let mut i = 0;
         while i < buffer.glyphs.len() {
             let mut next = i + 1;
-            if condition(&buffer.glyphs[i]) && !buffer.is_ignored(i, &lookup) {
-                next = self.apply_at(&lookup, buffer, i, 0)?.unwrap_or(next);
+            if is_wanted(buffer, i) {
+                next = self.apply_at(lookup, filter, buffer, i, 0)?.unwrap_or(next);
             }
             i = next;
         }
@@ -312,18 +523,28 @@ impl<'a> Layout<'a> {
     /// says that it takes too long.
     fn apply_at(
         &mut self,
-        lookup: &Lookup<'a>,
+        lookup: &'a Lookup,
+        filter: Filter,
         buffer: &mut Buffer,
         i: usize,
         depth: u8,
     ) -> Option<Option<usize>> {
-        for &(kind, table) in &lookup.subtables {
+        let id = buffer.glyphs[i].id;
+        let fits = |subtable: &&Subtable| subtable.starts.may_have(id);
+        for subtable in lookup.subtables.iter().filter(fits) {
             self.step()?;
+            let kind = subtable.kind;
+            let table = self.table.get(subtable.at..)?;
             let next = match (self.is_gpos, kind) {
-                (false, 5) | (true, 7) => self.context(lookup, table, buffer, i, depth),
-                (false, 6) | (true, 8) => self.chained_context(lookup, table, buffer, i, depth),
-                (false, kind) => self.replace_at(kind, table, lookup, buffer, i),
-                (true, kind) => self.position_at(kind, table, lookup, buffer, i),
+                (false, 5 | 6) | (true, 7 | 8) => {
+                    let is_chained = kind == if self.is_gpos { 8 } else { 6 };
+                    self.sequences(table, is_chained, id, |layout, sequence, matchers| {
+                        let places = layout.find_sequence(filter, buffer, i, sequence, matchers)?;
+                        layout.nested(sequence, filter.scope, buffer, places, depth)
+                    })
+                }
+                (false, kind) => self.replace_at(kind, table, filter, buffer, i),
+                (true, kind) => self.position_at(kind, table, filter, buffer, i),
             };
             if next.is_some() {
                 return Some(next);
@@ -332,202 +553,252 @@ impl<'a> Layout<'a> {
         Some(None)
     }
 
-    /// The places of the glyphs that a rule asks for, from `i` on. They have
-    /// to fit the numbers in the table.
-    pub(super) fn find(
+    /// Goes through the rules for sequences that start with a glyph until
+    /// there is a result.
+    fn sequences<T>(
         &mut self,
-        lookup: &Lookup,
-        buffer: &Buffer,
-        i: usize,
-        numbers: &[u16],
-        matches: Matcher,
-        forwards: bool,
-    ) -> Option<Vec<usize>> {
-        let mut places = Vec::with_capacity(numbers.len());
-        let mut last = i;
-        for number in numbers {
-            self.step()?;
-            last = if forwards {
-                buffer.next(last, lookup)?
-            } else {
-                buffer.previous(last, lookup)?
-            };
-            if !matches(buffer.glyphs[last].id, *number) {
+        table: &'a [u8],
+        is_chained: bool,
+        id: u16,
+        mut attempt: impl FnMut(&mut Self, &Sequence<'a>, [Matcher; 3]) -> Option<T>,
+    ) -> Option<T> {
+        let format = u16_at(table, 0)?;
+        if format == 3 {
+            let mut sequence = Sequence::read(table, 2, is_chained, 0)?;
+            let is_covered = |id: u16, offset: u16| covers(table, offset, id);
+            let (first, rest) = sequence.input.split_first()?;
+            if !is_covered(id, first) {
                 return None;
             }
-            places.push(last);
+            sequence.input = rest;
+            return attempt(self, &sequence, [&is_covered; 3]);
         }
+        let covered = coverage(part(table, 2)?, id)?;
+        let classes = |position: usize| part(table, position).unwrap_or_default();
+        let by_class = |table: &'a [u8]| move |id: u16, number: u16| class(table, id) == number;
+        let by_id = |id: u16, number: u16| id == number;
+        let (before, input, after);
+        let (set, matchers): (_, [Matcher; 3]) = match format {
+            1 => (part(table, 6 + 2 * covered)?, [&by_id; 3]),
+            2 => {
+                let [a, b, c] = if is_chained { [4, 6, 8] } else { [4; 3] };
+                (before, input, after) = (
+                    by_class(classes(a)),
+                    by_class(classes(b)),
+                    by_class(classes(c)),
+                );
+                let index = usize::from(class(classes(b), id));
+                let sets = if is_chained { 12 } else { 8 };
+                if index >= usize::from(u16_at(table, sets - 2)?) {
+                    return None;
+                }
+                (part(table, sets + 2 * index)?, [&before, &input, &after])
+            }
+            _ => return None,
+        };
+        for k in 0..usize::from(u16_at(set, 0)?) {
+            self.step()?;
+            let sequence = part(set, 2 + 2 * k);
+            let sequence = sequence.and_then(|rule| Sequence::read(rule, 0, is_chained, 1));
+            if let Some(sequence) = sequence
+                && let Some(result) = attempt(self, &sequence, matchers)
+            {
+                return Some(result);
+            }
+        }
+        None
+    }
+
+    /// Whether a lookup would replace exactly these glyphs.
+    pub(super) fn would_replace(
+        &mut self,
+        index: u16,
+        glyphs: &[u16],
+        without_context: bool,
+    ) -> bool {
+        let (Some(lookup), Some((first, rest))) = (self.lookup(index), glyphs.split_first()) else {
+            return false;
+        };
+        let covered = |table: &[u8]| coverage(part(table, 2)?, *first);
+        lookup.subtables.iter().any(|subtable| {
+            let table = self.table.get(subtable.at..).unwrap_or_default();
+            match subtable.kind {
+                1..=3 | 8 => rest.is_empty() && covered(table).is_some(),
+                4 => covered(table)
+                    .and_then(|index| part(table, 6 + 2 * index))
+                    .is_some_and(|set| {
+                        ligatures(set).any(|(_, parts)| parts.iter().eq(rest.iter().copied()))
+                    }),
+                kind @ (5 | 6) => self
+                    .sequences(table, kind == 6, *first, |_, sequence, matchers| {
+                        let has_context =
+                            !sequence.before.0.is_empty() || !sequence.after.0.is_empty();
+                        let input = sequence.input;
+                        let fits = input.0.len() == rest.len()
+                            && !(has_context && without_context)
+                            && rest
+                                .iter()
+                                .zip(input.iter())
+                                .all(|(id, number)| matchers[1](*id, number));
+                        fits.then_some(())
+                    })
+                    .is_some(),
+                _ => false,
+            }
+        })
+    }
+
+    /// Looks for the glyphs that a rule asks for, from `i` on. They have to
+    /// fit the numbers in the table. Returns the places of those that the rule
+    /// is about.
+    pub(super) fn find(
+        &mut self,
+        filter: Filter,
+        buffer: &Buffer,
+        i: usize,
+        numbers: Numbers,
+        matches: Matcher,
+        side: Side,
+    ) -> Option<Vec<usize>> {
+        let scope = filter.scope;
+        let is_context = side != Side::Input;
+        let first = &buffer.glyphs[i];
+        let mut places = Vec::new();
+        let mut last = i;
+        for number in numbers.iter() {
+            loop {
+                self.step()?;
+                last = if side == Side::Before {
+                    last.checked_sub(1)?
+                } else {
+                    last + 1
+                };
+                let glyph = buffer.glyphs.get(last)?;
+                if buffer.is_ignored(last, filter) {
+                    continue;
+                }
+                let is_inside = scope.flags & SYLLABLE == 0 || glyph.syllable == first.syllable;
+                let is_wanted = is_context || glyph.features & scope.features != 0;
+                if is_inside && is_wanted && matches(glyph.id, number) {
+                    break;
+                }
+                if !filter.passes(glyph.hidden, is_context) {
+                    return None;
+                }
+            }
+            if side == Side::Input {
+                if !buffer.belong_together(i, last, filter) {
+                    return None;
+                }
+                places.push(last);
+            }
+        }
+        Some(places)
+    }
+
+    /// Looks for a sequence between two others.
+    fn find_sequence(
+        &mut self,
+        filter: Filter,
+        buffer: &Buffer,
+        i: usize,
+        sequence: &Sequence,
+        matchers: [Matcher; 3],
+    ) -> Option<Vec<usize>> {
+        let input = sequence.input;
+        let mut places = self.find(filter, buffer, i, input, matchers[1], Side::Input)?;
+        let last = places.last().copied().unwrap_or(i);
+        // As in HarfBuzz, which libass uses, the end of a syllable does not
+        // matter for what comes after several glyphs, and for what comes
+        // before once the text has another length.
+        let anywhere = filter.across_syllables();
+        let after = if last == i { filter } else { anywhere };
+        let is_even = buffer.glyphs.len() == self.length;
+        let before = if is_even { filter } else { anywhere };
+        self.find(
+            after,
+            buffer,
+            last,
+            sequence.after,
+            matchers[2],
+            Side::After,
+        )?;
+        self.find(
+            before,
+            buffer,
+            i,
+            sequence.before,
+            matchers[0],
+            Side::Before,
+        )?;
+        places.insert(0, i);
         Some(places)
     }
 
     /// Applies other lookups at places of a sequence that was found.
     fn nested(
         &mut self,
-        records: &[u8],
-        count: usize,
+        sequence: &Sequence,
+        scope: Scope,
         buffer: &mut Buffer,
         mut places: Vec<usize>,
         depth: u8,
     ) -> Option<usize> {
-        for i in 0..count.min(MAX_LENGTH) {
-            let sequence = usize::from(u16_at(records, 4 * i)?);
-            let index = u16_at(records, 4 * i + 2)?;
-            let Some(&place) = places.get(sequence).filter(|_| depth < MAX_DEPTH) else {
+        let mut end = places.last()? + 1;
+        for i in 0..sequence.count.min(MAX_LENGTH) {
+            let action = |field: usize| u16_at(sequence.actions, 4 * i + 2 * field);
+            let (at, index) = (usize::from(action(0)?), action(1)?);
+            let Some(&place) = places.get(at).filter(|_| depth < MAX_DEPTH) else {
                 continue;
             };
             let Some(lookup) = self.lookup(index) else {
                 continue;
             };
-            if place >= buffer.glyphs.len() || buffer.is_ignored(place, &lookup) {
+            let filter = self.filter(lookup, scope);
+            let length = buffer.glyphs.len();
+            if place >= length {
                 continue;
             }
-            let length = buffer.glyphs.len();
-            self.apply_at(&lookup, buffer, place, depth + 1)?;
+            self.apply_at(lookup, filter, buffer, place, depth + 1)?;
             let new_length = buffer.glyphs.len();
             if new_length > length {
                 let added = new_length - length;
-                for other in &mut places[sequence + 1..] {
+                end += added;
+                for other in &mut places[at + 1..] {
                     *other += added;
                 }
                 let new = place + 1..=place + added;
-                places.splice(sequence + 1..sequence + 1, new);
+                places.splice(at + 1..at + 1, new);
             } else if new_length < length {
                 let removed = length - new_length;
-                let end = (sequence + 1 + removed).min(places.len());
-                places.drain(sequence + 1..end);
-                for other in &mut places[sequence + 1..] {
+                end = end.saturating_sub(removed).max(place);
+                let last = (at + 1 + removed).min(places.len());
+                places.drain(at + 1..last);
+                for other in &mut places[at + 1..] {
                     *other = other.saturating_sub(removed).max(place + 1);
                 }
             }
         }
-        let end = places.last().map_or(0, |last| last + 1);
         Some(end.min(buffer.glyphs.len()))
     }
+}
 
-    fn context(
-        &mut self,
-        lookup: &Lookup<'a>,
-        table: &[u8],
-        buffer: &mut Buffer,
-        i: usize,
-        depth: u8,
-    ) -> Option<usize> {
-        let id = buffer.glyphs[i].id;
-        let format = u16_at(table, 0)?;
-        if format == 3 {
-            let count = usize::from(u16_at(table, 2)?);
-            let actions = usize::from(u16_at(table, 4)?);
-            let numbers = numbers(table, 6, count)?;
-            let is_covered = |id: u16, offset: u16| covers(table, offset, id);
-            if !is_covered(id, *numbers.first()?) {
-                return None;
-            }
-            let rest = self.find(lookup, buffer, i, &numbers[1..], &is_covered, true)?;
-            let places = std::iter::once(i).chain(rest).collect();
-            return self.nested(table.get(6 + 2 * count..)?, actions, buffer, places, depth);
-        }
-        let covered = coverage(part(table, 2)?, id)?;
-        let classes = part(table, 4).filter(|_| format == 2).unwrap_or_default();
-        let by_class = |id: u16, number: u16| class(classes, id) == number;
-        let by_id = |id: u16, number: u16| id == number;
-        let (set, matches): (_, Matcher) = match format {
-            1 => (part(table, 6 + 2 * covered)?, &by_id),
-            2 => {
-                let index = class(classes, id);
-                if index >= u16_at(table, 6)? {
-                    return None;
-                }
-                (part(table, 8 + 2 * usize::from(index))?, &by_class)
-            }
-            _ => return None,
-        };
-        for k in 0..usize::from(u16_at(set, 0)?) {
-            self.step()?;
-            let rule = part(set, 2 + 2 * k)?;
-            let count = usize::from(u16_at(rule, 0)?).checked_sub(1)?;
-            let actions = usize::from(u16_at(rule, 2)?);
-            let numbers = numbers(rule, 4, count)?;
-            if let Some(rest) = self.find(lookup, buffer, i, &numbers, matches, true) {
-                let places = std::iter::once(i).chain(rest).collect();
-                let records = rule.get(4 + 2 * count..)?;
-                return self.nested(records, actions, buffer, places, depth);
-            }
-        }
-        None
-    }
+/// Which part of a rule is looked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Side {
+    Before,
+    Input,
+    After,
+}
 
-    fn chained_context(
-        &mut self,
-        lookup: &Lookup<'a>,
-        table: &[u8],
-        buffer: &mut Buffer,
-        i: usize,
-        depth: u8,
-    ) -> Option<usize> {
-        let id = buffer.glyphs[i].id;
-        let format = u16_at(table, 0)?;
-        if format == 3 {
-            let (before, at) = counted(table, 2, 0)?;
-            let (input, at) = counted(table, at, 0)?;
-            let (after, at) = counted(table, at, 0)?;
-            let is_covered = |id: u16, offset: u16| covers(table, offset, id);
-            if !is_covered(id, *input.first()?) {
-                return None;
-            }
-            let matchers: [Matcher; 3] = [&is_covered; 3];
-            let rule = (&before[..], &input[1..], &after[..]);
-            let places = self.find_chained(lookup, buffer, i, rule, matchers)?;
-            let actions = usize::from(u16_at(table, at)?);
-            return self.nested(table.get(at + 2..)?, actions, buffer, places, depth);
-        }
-        let covered = coverage(part(table, 2)?, id)?;
-        let classes = |position: usize| part(table, position).filter(|_| format == 2);
-        let classes = [4, 6, 8].map(|position| classes(position).unwrap_or_default());
-        let by_class = classes.map(|table| move |id: u16, number: u16| class(table, id) == number);
-        let by_id = |id: u16, number: u16| id == number;
-        let (set, matchers): (_, [Matcher; 3]) = match format {
-            1 => (part(table, 6 + 2 * covered)?, [&by_id; 3]),
-            2 => {
-                let index = class(classes[1], id);
-                if index >= u16_at(table, 10)? {
-                    return None;
-                }
-                let set = part(table, 12 + 2 * usize::from(index))?;
-                (set, [&by_class[0], &by_class[1], &by_class[2]])
-            }
-            _ => return None,
-        };
-        for k in 0..usize::from(u16_at(set, 0)?) {
-            self.step()?;
-            let rule = part(set, 2 + 2 * k)?;
-            let (before, at) = counted(rule, 0, 0)?;
-            // The first glyph is known already and not in the list.
-            let (input, at) = counted(rule, at, 1)?;
-            let (after, at) = counted(rule, at, 0)?;
-            let sequence = (&before[..], &input[..], &after[..]);
-            if let Some(places) = self.find_chained(lookup, buffer, i, sequence, matchers) {
-                let actions = usize::from(u16_at(rule, at)?);
-                return self.nested(rule.get(at + 2..)?, actions, buffer, places, depth);
-            }
-        }
-        None
-    }
-
-    /// Looks for a sequence between two others.
-    pub(super) fn find_chained(
-        &mut self,
-        lookup: &Lookup,
-        buffer: &Buffer,
-        i: usize,
-        (before, input, after): (&[u16], &[u16], &[u16]),
-        matchers: [Matcher; 3],
-    ) -> Option<Vec<usize>> {
-        let rest = self.find(lookup, buffer, i, input, matchers[1], true)?;
-        let last = rest.last().copied().unwrap_or(i);
-        self.find(lookup, buffer, last, after, matchers[2], true)?;
-        self.find(lookup, buffer, i, before, matchers[0], false)?;
-        Some(std::iter::once(i).chain(rest).collect())
-    }
+/// The ligatures that start with a glyph: the new one, and the glyphs that
+/// come after the first.
+pub(super) fn ligatures(set: &[u8]) -> impl Iterator<Item = (u16, Numbers<'_>)> {
+    let count = usize::from(u16_at(set, 0).unwrap_or(0));
+    (0..count).filter_map(|k| {
+        let rule = part(set, 2 + 2 * k)?;
+        Some((u16_at(rule, 0)?, counted(rule, 2, 1)?.0))
+    })
 }
 
 /// Whether the coverage table at an offset has a glyph.
@@ -537,43 +808,96 @@ pub(super) fn covers(table: &[u8], offset: u16, glyph: u16) -> bool {
         .is_some_and(|table| coverage(table, glyph).is_some())
 }
 
-fn numbers(table: &[u8], start: usize, count: usize) -> Option<Vec<u16>> {
-    if count > MAX_LENGTH {
-        return None;
+/// Several numbers in a table.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Numbers<'a>(&'a [[u8; 2]]);
+
+impl<'a> Numbers<'a> {
+    fn read(table: &'a [u8], start: usize, count: usize) -> Option<Self> {
+        let bytes = slice(table, start, 2 * count).filter(|_| count <= MAX_LENGTH)?;
+        Some(Self(bytes.as_chunks().0))
     }
-    (0..count).map(|i| u16_at(table, start + 2 * i)).collect()
+
+    pub(super) fn iter(self) -> impl ExactSizeIterator<Item = u16> {
+        self.0.iter().map(|bytes| u16::from_be_bytes(*bytes))
+    }
+
+    fn split_first(self) -> Option<(u16, Self)> {
+        let (first, rest) = self.0.split_first()?;
+        Some((u16::from_be_bytes(*first), Self(rest)))
+    }
 }
 
 /// A list with its length in front, and where it ends. The length can include
 /// numbers that are not there.
-pub(super) fn counted(table: &[u8], start: usize, missing: usize) -> Option<(Vec<u16>, usize)> {
+pub(super) fn counted(table: &[u8], start: usize, missing: usize) -> Option<(Numbers<'_>, usize)> {
     let count = usize::from(u16_at(table, start)?).checked_sub(missing)?;
-    Some((numbers(table, start + 2, count)?, start + 2 + 2 * count))
+    let numbers = Numbers::read(table, start + 2, count)?;
+    Some((numbers, start + 2 + 2 * count))
 }
 
-/// The names that fonts use for a script, and for its most common language.
-fn tags(script: [u8; 4]) -> ([u8; 4], Option<[u8; 4]>) {
-    let tag = match &script {
-        b"laoo" => *b"lao ",
-        b"yiii" => *b"yi  ",
-        b"nkoo" => *b"nko ",
-        b"vaii" => *b"vai ",
-        b"hira" => *b"kana",
-        _ => script,
+/// The names that fonts use for a script, best first.
+fn tags(script: [u8; 4]) -> Vec<[u8; 4]> {
+    // Scripts for which the way in which fonts work has changed.
+    let newer = match &script {
+        b"beng" => b"bng2",
+        b"deva" => b"dev2",
+        b"gujr" => b"gjr2",
+        b"guru" => b"gur2",
+        b"knda" => b"knd2",
+        b"mlym" => b"mlm2",
+        b"mymr" => b"mym2",
+        b"orya" => b"ory2",
+        b"taml" => b"tml2",
+        b"telu" => b"tel2",
+        b"laoo" => return vec![*b"lao "],
+        b"yiii" => return vec![*b"yi  "],
+        b"nkoo" => return vec![*b"nko "],
+        b"vaii" => return vec![*b"vai "],
+        b"hira" => return vec![*b"kana"],
+        _ => return vec![script],
     };
-    let language = match &script {
-        b"latn" => *b"ENG ",
+    let mut newest = *newer;
+    newest[3] = b'3';
+    vec![newest, *newer, script]
+}
+
+/// The name that fonts use for the most common language of a script.
+fn language(script: [u8; 4]) -> Option<[u8; 4]> {
+    Some(match &script {
         b"arab" => *b"ARA ",
+        b"armn" => *b"HYE ",
+        b"beng" => *b"BEN ",
+        b"cans" => *b"INU ",
+        b"cher" => *b"CHR ",
+        b"copt" => *b"COP ",
         b"cyrl" => *b"RUS ",
+        b"deva" => *b"HIN ",
+        b"ethi" => *b"AMH ",
+        b"geor" => *b"KAT ",
         b"grek" => *b"ELL ",
+        b"gujr" => *b"GUJ ",
+        b"guru" => *b"PAN ",
+        b"hang" => *b"KOR ",
         b"hebr" => *b"IWR ",
         b"hira" | b"kana" => *b"JAN ",
-        b"hang" => *b"KOR ",
-        b"thai" => *b"THA ",
-        b"syrc" => *b"SYR ",
-        b"thaa" => *b"DIV ",
+        b"khmr" => *b"KHM ",
+        b"knda" => *b"KAN ",
+        b"laoo" => *b"LAO ",
+        b"latn" => *b"ENG ",
+        b"mlym" => *b"MAL ",
+        b"mong" => *b"MNG ",
+        b"mymr" => *b"BRM ",
         b"nkoo" => *b"NKO ",
-        _ => return (tag, None),
-    };
-    (tag, Some(language))
+        b"orya" => *b"ORI ",
+        b"sinh" => *b"SNH ",
+        b"syrc" => *b"SYR ",
+        b"taml" => *b"TAM ",
+        b"telu" => *b"TEL ",
+        b"tglg" => *b"TGL ",
+        b"thaa" => *b"DIV ",
+        b"thai" => *b"THA ",
+        b"tibt" => *b"TIB ",
+        _ => return None,
+    })
 }

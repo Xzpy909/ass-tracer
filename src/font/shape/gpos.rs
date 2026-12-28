@@ -1,9 +1,10 @@
 //! Moving glyphs: kerning, marks, and letters that connect at an angle.
 
-use super::table::{Buffer, Layout, Lookup, class, coverage, part};
-use super::{Kind, Options};
+use super::table::{Buffer, Filter, JOINER, Layout, class, coverage, part};
+use super::{Glyph, Kind, Options};
 use crate::drawing::Point;
 use crate::font::reader::{i16_at, u16_at};
+use crate::font::search;
 
 /// Where a glyph goes, compared to the end of the one before it.
 #[derive(Clone, Copy, Debug, Default)]
@@ -11,52 +12,93 @@ pub(super) struct Position {
     pub(super) advance: f64,
     pub(super) x: f64,
     pub(super) y: f64,
-    /// The glyph that a mark sits on. Its place is relative to that one.
-    pub(super) base: Option<usize>,
-    /// The neighbour whose height decides about the height of this one.
-    pub(super) neighbour: Option<usize>,
+    /// Its place can be relative to that of another glyph.
+    link: Option<Link>,
+}
+
+/// The other glyph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Link {
+    /// The letter that a mark is on, or another mark.
+    Base(usize),
+    /// A letter that is connected. It only decides about the height.
+    Neighbour(usize),
+}
+
+impl Position {
+    pub(super) fn new(advance: f64) -> Self {
+        Self {
+            advance,
+            ..Self::default()
+        }
+    }
 }
 
 /// Turns places that are relative to other glyphs into normal ones.
 pub(super) fn follow(positions: &mut [Position], right_to_left: bool) {
-    // Neighbours can be on either side, but all of a line are on the same.
-    let indices = 0..positions.len();
-    let mut take = |i: usize, is_wanted: fn(usize, usize) -> bool| {
-        if let Some(other) = positions[i].neighbour.filter(|other| is_wanted(*other, i)) {
-            positions[i].y += positions[other].y;
+    let mut path = Vec::new();
+    for start in 0..positions.len() {
+        let mut i = start;
+        while let Some(link) = positions[i].link.take() {
+            path.push((i, link));
+            i = match link {
+                Link::Base(other) | Link::Neighbour(other) => other,
+            };
         }
-    };
-    indices.clone().rev().for_each(|i| take(i, |a, b| a > b));
-    indices.clone().for_each(|i| take(i, |a, b| a < b));
-    for i in indices {
-        let Some(base) = positions[i].base.filter(|base| *base < i) else {
-            continue;
-        };
-        let between = if right_to_left {
-            positions[base + 1..=i].iter().map(|p| p.advance).sum()
-        } else {
-            -positions[base..i].iter().map(|p| p.advance).sum::<f64>()
-        };
-        positions[i].x += positions[base].x + between;
-        positions[i].y += positions[base].y;
+        for (i, link) in path.drain(..).rev() {
+            match link {
+                Link::Neighbour(other) => positions[i].y += positions[other].y,
+                Link::Base(base) => {
+                    let sum = |positions: &[Position]| -> f64 {
+                        positions.iter().map(|position| position.advance).sum()
+                    };
+                    let between = if right_to_left {
+                        sum(&positions[base + 1..=i])
+                    } else {
+                        -sum(&positions[base..i])
+                    };
+                    positions[i].x += positions[base].x + between;
+                    positions[i].y += positions[base].y;
+                }
+            }
+        }
+    }
+}
+
+/// Makes the height of a letter depend on that of a neighbour. If it already
+/// depends on another one, that one depends on this letter from now on.
+fn link_heights(positions: &mut [Position], letter: usize, neighbour: usize, by: f64) {
+    let mut last = letter;
+    let mut y = positions[letter].y;
+    let mut link = positions[letter].link.take();
+    while let Some(Link::Neighbour(other)) = link
+        && other != neighbour
+    {
+        link = positions[other].link.replace(Link::Neighbour(last));
+        y = std::mem::replace(&mut positions[other].y, -y);
+        last = other;
+    }
+    positions[letter].link = Some(Link::Neighbour(neighbour));
+    positions[letter].y = by;
+    if positions[neighbour].link == Some(Link::Neighbour(letter)) {
+        positions[neighbour].link = None;
+        positions[neighbour].y = 0.0;
     }
 }
 
 impl Layout<'_> {
-    /// Applies the rules that are on by default. Returns whether there are any
-    /// for kerning, which is only used if it is wanted.
-    pub(super) fn position(&mut self, buffer: &mut Buffer, options: Options) -> bool {
-        let features = self.features(options);
-        let lookups = Self::lookups(&features, |tag| match tag {
-            b"mark" | b"mkmk" | b"curs" | b"dist" | b"abvm" | b"blwm" => true,
-            b"kern" => options.kerning,
-            _ => false,
-        });
+    /// Applies the rules that are on by default.
+    pub(super) fn position(&mut self, buffer: &mut Buffer, options: Options) {
         self.right_to_left = options.right_to_left;
-        for lookup in lookups {
-            let _ = self.apply(lookup, buffer, |_| true);
-        }
-        features.iter().any(|(tag, _)| tag == b"kern")
+        let kerning: &[&[u8; 4]] = if options.kerning { &[b"kern"] } else { &[] };
+        self.stage(
+            buffer,
+            &[
+                (0, &[b"abvm", b"blwm", b"curs", b"dist"]),
+                (0, kerning),
+                (JOINER, &[b"mark", b"mkmk"]),
+            ],
+        );
     }
 
     /// Applies a rule. Returns where to go on.
@@ -64,7 +106,7 @@ impl Layout<'_> {
         &mut self,
         kind: u16,
         table: &[u8],
-        lookup: &Lookup,
+        filter: Filter,
         buffer: &mut Buffer,
         i: usize,
     ) -> Option<usize> {
@@ -83,7 +125,7 @@ impl Layout<'_> {
                 Some(i + 1)
             }
             2 => {
-                let next = buffer.next(i, lookup)?;
+                let next = buffer.next(i, filter)?;
                 let other = buffer.glyphs[next].id;
                 let values = [u16_at(table, 4)?, u16_at(table, 6)?];
                 let sizes = values.map(size);
@@ -93,12 +135,7 @@ impl Layout<'_> {
                         let record = 2 + sizes[0] + sizes[1];
                         let count = usize::from(u16_at(set, 0)?);
                         let place = |k: usize| 2 + k * record;
-                        let k = crate::font::partition(count, |k| {
-                            u16_at(set, place(k)).is_some_and(|id| id < other)
-                        });
-                        if k >= count || u16_at(set, place(k))? != other {
-                            return None;
-                        }
+                        let k = search(count, |k| Some(u16_at(set, place(k))?.cmp(&other)))?;
                         (set, place(k) + 2)
                     }
                     2 => {
@@ -119,8 +156,8 @@ impl Layout<'_> {
                 // The second one can start another pair if it did not move.
                 Some(if values[1] == 0 { next } else { next + 1 })
             }
-            3 => self.connect(table, lookup, buffer, i, index),
-            4..=6 => attach(kind, table, lookup, buffer, i, index),
+            3 => self.connect(table, filter, buffer, i, index),
+            4..=6 => attach(kind, table, filter, buffer, i, index),
             _ => None,
         }
     }
@@ -129,14 +166,14 @@ impl Layout<'_> {
     fn connect(
         &mut self,
         table: &[u8],
-        lookup: &Lookup,
+        filter: Filter,
         buffer: &mut Buffer,
         i: usize,
         index: usize,
     ) -> Option<usize> {
         let records = part(table, 2)?;
         let entry = anchor(table, 6 + 4 * index)?;
-        let last = buffer.previous(i, lookup)?;
+        let last = buffer.previous(i, filter)?;
         let last_index = coverage(records, buffer.glyphs[last].id)?;
         let exit = anchor(table, 6 + 4 * last_index + 2)?;
         let positions = &mut buffer.positions;
@@ -152,12 +189,10 @@ impl Layout<'_> {
             positions[i].x -= by;
         }
         // The flag says that the last letter stays on the baseline.
-        if lookup.flags & 1 != 0 {
-            positions[last].neighbour = Some(i);
-            positions[last].y = entry.y - exit.y;
+        if filter.flags & 1 != 0 {
+            link_heights(positions, last, i, entry.y - exit.y);
         } else {
-            positions[i].neighbour = Some(last);
-            positions[i].y = exit.y - entry.y;
+            link_heights(positions, i, last, exit.y - entry.y);
         }
         Some(i + 1)
     }
@@ -167,7 +202,7 @@ impl Layout<'_> {
 fn attach(
     kind: u16,
     table: &[u8],
-    lookup: &Lookup,
+    filter: Filter,
     buffer: &mut Buffer,
     i: usize,
     index: usize,
@@ -181,28 +216,39 @@ fn attach(
         return None;
     }
     let glyphs = &buffer.glyphs;
-    let base = if kind == 6 {
-        let base = buffer.previous(i, lookup)?;
-        let (a, b) = (&glyphs[base], &glyphs[i]);
-        // Marks on different letters of a ligature have nothing to do with
-        // each other.
-        let same = a.ligature == b.ligature && a.component == b.component;
-        if a.kind != Kind::Mark || !(same || a.ligature == 0 || b.ligature == 0) {
-            return None;
+    let covered = |i: usize| coverage(part(table, 4)?, glyphs[i].id);
+    let is_letter = |glyph: &Glyph| glyph.kind != Kind::Mark && !filter.passes(glyph.hidden, false);
+    let mark = &glyphs[i];
+    let base = match kind {
+        4 => (0..i).rev().find(|base| {
+            is_letter(&glyphs[*base]) && (is_first_part(glyphs, *base) || covered(*base).is_some())
+        })?,
+        5 => (0..i).rev().find(|base| is_letter(&glyphs[*base]))?,
+        _ => {
+            let other = buffer.previous(i, filter.for_marks())?;
+            // Marks on different letters of a ligature have nothing to do
+            // with each other, but a mark can be a ligature itself.
+            let glyph = &glyphs[other];
+            let is_ligature = |glyph: &Glyph| glyph.ligature != 0 && glyph.component == 0;
+            let fits = if glyph.ligature == mark.ligature {
+                glyph.ligature == 0 || glyph.component == mark.component
+            } else {
+                is_ligature(glyph) || is_ligature(mark)
+            };
+            if glyph.kind != Kind::Mark || !fits {
+                return None;
+            }
+            other
         }
-        base
-    } else {
-        (0..i).rev().find(|base| glyphs[*base].kind != Kind::Mark)?
     };
-    let base_index = coverage(part(table, 4)?, glyphs[base].id)?;
+    let base_index = covered(base)?;
     let base_anchor = if kind == 5 {
         let ligature = part(bases, 2 + 2 * base_index)?;
         let count = usize::from(u16_at(ligature, 0)?);
-        let (glyph, mark) = (&glyphs[base], &glyphs[i]);
-        let component = if glyph.ligature != 0 && glyph.ligature == mark.ligature {
-            mark.component.min(count)
-        } else {
-            count
+        let is_on_part = mark.ligature != 0 && mark.ligature == glyphs[base].ligature;
+        let component = match mark.component {
+            component if is_on_part && component > 0 => component.min(count),
+            _ => count,
         };
         let row = component.checked_sub(1)?;
         anchor(ligature, 2 + 2 * (row * classes + class))?
@@ -210,10 +256,22 @@ fn attach(
         anchor(bases, 2 + 2 * (base_index * classes + class))?
     };
     let position = &mut buffer.positions[i];
-    position.base = Some(base);
+    position.link = Some(Link::Base(base));
     position.x = base_anchor.x - mark_anchor.x;
     position.y = base_anchor.y - mark_anchor.y;
     Some(i + 1)
+}
+
+/// If rules made several glyphs of one, marks are on the first of them.
+fn is_first_part(glyphs: &[Glyph], i: usize) -> bool {
+    let glyph = &glyphs[i];
+    let is_next = |last: &Glyph| {
+        last.kind != Kind::Mark
+            && last.is_multiplied
+            && last.ligature == glyph.ligature
+            && last.component + 1 == glyph.component
+    };
+    !glyph.is_multiplied || i == 0 || !is_next(&glyphs[i - 1])
 }
 
 /// The point that an offset leads to.

@@ -9,6 +9,8 @@ mod reader;
 mod set;
 mod shape;
 
+use std::cmp::Ordering;
+use std::ops::RangeInclusive;
 use std::sync::{Arc, OnceLock};
 
 use crate::drawing::Point;
@@ -16,6 +18,7 @@ use crate::path::{Bounds, Path};
 use cff::Cff;
 use reader::{i16_at, slice, u16_at, u32_at};
 pub(crate) use set::{FontSet, Wanted};
+use shape::Lookups;
 pub(crate) use shape::{Options, Placed};
 
 /// Limits for broken or hostile fonts.
@@ -67,6 +70,8 @@ pub(crate) struct Font {
     cmap: Option<(usize, bool)>,
     cff: Option<Cff>,
     outlines: Vec<OnceLock<Box<Chunk>>>,
+    /// The rules of `GSUB` and `GPOS`.
+    lookups: [Lookups; 2],
 }
 
 impl Font {
@@ -115,6 +120,7 @@ impl Font {
             cmap: None,
             cff: None,
             outlines: Vec::new(),
+            lookups: Default::default(),
         };
         font.read_measures()?;
         font.read_names();
@@ -279,7 +285,8 @@ impl Font {
     pub(crate) fn width(&self, glyph: u16) -> f64 {
         let index = usize::from(glyph).min(self.advance_count.saturating_sub(1));
         let table = self.table(b"hmtx");
-        let width = table.and_then(|table| u16_at(table, 4 * index));
+        // Some old fonts have marks with a width below zero.
+        let width = table.and_then(|table| i16_at(table, 4 * index));
         f64::from(width.unwrap_or(0))
     }
 
@@ -341,11 +348,11 @@ fn lookup(table: &[u8], code: u32) -> Option<u16> {
             let starts = ends + 2 * segments + 2;
             let deltas = starts + 2 * segments;
             let offsets = deltas + 2 * segments;
-            let i = partition(segments, |i| {
-                u16_at(table, ends + 2 * i).is_some_and(|end| end < code)
-            });
-            let start = u16_at(table, starts + 2 * i).filter(|_| i < segments)?;
-            let from_start = code.checked_sub(start)?;
+            let i = search(segments, |i| {
+                let range = u16_at(table, starts + 2 * i)?..=u16_at(table, ends + 2 * i)?;
+                Some(compare_range(&range, &code))
+            })?;
+            let from_start = code - u16_at(table, starts + 2 * i)?;
             let delta = u16_at(table, deltas + 2 * i)?;
             let position = offsets + 2 * i;
             let offset = u16_at(table, position)?;
@@ -366,27 +373,42 @@ fn lookup(table: &[u8], code: u32) -> Option<u16> {
         }
         12 => {
             let groups = u32_at(table, 12)? as usize;
-            let i = partition(groups, |i| {
-                u32_at(table, 16 + 12 * i + 4).is_some_and(|end| end < code)
-            });
-            let group = slice(table, 16 + 12 * i, 12).filter(|_| i < groups)?;
-            let index = code.checked_sub(u32_at(group, 0)?)?;
-            u16::try_from(u32_at(group, 8)?.checked_add(index)?).ok()
+            let group = |i: usize| slice(table, 16 + 12 * i, 12);
+            let i = search(groups, |i| {
+                let range = u32_at(group(i)?, 0)?..=u32_at(group(i)?, 4)?;
+                Some(compare_range(&range, &code))
+            })?;
+            let index = code - u32_at(group(i)?, 0)?;
+            u16::try_from(u32_at(group(i)?, 8)?.checked_add(index)?).ok()
         }
         _ => None,
     }
 }
 
-/// The first index for which the condition is false.
-fn partition(len: usize, condition: impl Fn(usize) -> bool) -> usize {
-    let (mut low, mut high) = (0, len);
-    while low < high {
-        let middle = low + (high - low) / 2;
-        if condition(middle) {
-            low = middle + 1;
-        } else {
-            high = middle;
+/// Finds an entry of a table that is in order. The function says how an entry
+/// compares to what is wanted. Some fonts have tables that are not in order:
+/// what is found then depends on where this looks, so it does that in the same
+/// places as other programs.
+fn search(count: usize, compare: impl Fn(usize) -> Option<Ordering>) -> Option<usize> {
+    let mut range = 0..count;
+    while !range.is_empty() {
+        let middle = (range.start + range.end - 1) / 2;
+        match compare(middle)? {
+            Ordering::Less => range.start = middle + 1,
+            Ordering::Equal => return Some(middle),
+            Ordering::Greater => range.end = middle,
         }
     }
-    low
+    None
+}
+
+/// How a range compares to a number that can be inside of it.
+fn compare_range<T: Ord>(range: &RangeInclusive<T>, number: &T) -> Ordering {
+    if range.end() < number {
+        Ordering::Less
+    } else if range.start() > number {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
 }

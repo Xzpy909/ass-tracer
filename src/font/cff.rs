@@ -1,6 +1,8 @@
 //! Glyph shapes in the Compact Font Format, used by OpenType fonts with
 //! PostScript curves.
 
+use std::cmp::Ordering;
+
 use super::reader::{slice, u16_at};
 use crate::drawing::Point;
 use crate::path::Path;
@@ -168,11 +170,18 @@ impl Cff {
                 .map(|v| usize::from(*v)),
             3 => {
                 let count = usize::from(u16_at(data, select + 1)?);
-                let i = super::partition(count, |i| {
-                    u16_at(data, select + 3 + 3 * i).is_some_and(|first| first <= glyph)
-                });
-                data.get(select + 3 + 3 * i.checked_sub(1)? + 2)
-                    .map(|v| usize::from(*v))
+                // Each range ends where the next one starts.
+                let start = |i: usize| u16_at(data, select + 3 + 3 * i);
+                let i = super::search(count, |i| {
+                    Some(if start(i + 1)? <= glyph {
+                        Ordering::Less
+                    } else if start(i)? > glyph {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Equal
+                    })
+                })?;
+                data.get(select + 3 + 3 * i + 2).map(|v| usize::from(*v))
             }
             _ => None,
         }

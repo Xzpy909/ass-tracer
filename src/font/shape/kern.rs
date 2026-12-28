@@ -1,57 +1,114 @@
 //! The old table for kerning, which fonts without `GPOS` have.
 
-use super::Kind;
 use super::table::Buffer;
-use crate::font::partition;
-use crate::font::reader::{i16_at, slice, u16_at, u32_at};
+use super::{Hidden, Kind};
+use crate::font::reader::{i16_at, u16_at, u32_at};
+use crate::font::search;
 
 /// Limit for broken or hostile fonts.
-const MAX_SUBTABLES: usize = 32;
+const MAX_SUBTABLES: u32 = 32;
 
-pub(super) fn apply(table: &[u8], buffer: &mut Buffer) {
-    let letters = (0..buffer.glyphs.len()).filter(|i| buffer.glyphs[*i].kind != Kind::Mark);
-    let letters: Vec<usize> = letters.collect();
+pub(super) fn apply(table: &[u8], buffer: &mut Buffer, right_to_left: bool) {
+    let is_letter = |i: &usize| {
+        let glyph = &buffer.glyphs[*i];
+        glyph.kind != Kind::Mark && glyph.hidden == Hidden::No
+    };
+    let letters: Vec<usize> = (0..buffer.glyphs.len()).filter(is_letter).collect();
     let subtables = subtables(table);
     for pair in letters.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        let ids = (buffer.glyphs[a].id, buffer.glyphs[b].id);
-        let by: f64 = subtables.iter().filter_map(|table| find(table, ids)).sum();
+        // The table has the one on the left first.
+        let (left, right) = if right_to_left {
+            (pair[1], pair[0])
+        } else {
+            (pair[0], pair[1])
+        };
+        let ids = (buffer.glyphs[left].id, buffer.glyphs[right].id);
+        let distances = subtables.iter().filter_map(|table| table.find(ids));
+        let by: f64 = distances.map(f64::from).sum();
         // Both sides get the same share.
-        buffer.positions[a].advance += by / 2.0;
-        buffer.positions[b].advance += by / 2.0;
-        buffer.positions[b].x += by / 2.0;
+        buffer.positions[left].advance += by / 2.0;
+        buffer.positions[right].advance += by / 2.0;
+        buffer.positions[right].x += by / 2.0;
     }
 }
 
-/// The lists of pairs for horizontal text.
-fn subtables(table: &[u8]) -> Vec<&[u8]> {
+/// Distances between glyphs.
+struct Subtable<'a> {
+    format: u16,
+    table: &'a [u8],
+    /// Where the part starts that depends on the format.
+    start: usize,
+}
+
+/// The subtables for horizontal text.
+fn subtables(table: &[u8]) -> Vec<Subtable<'_>> {
     let mut subtables = Vec::new();
-    if u16_at(table, 0) != Some(0) {
-        return subtables;
-    }
-    let count = usize::from(u16_at(table, 2).unwrap_or(0));
-    let mut rest = table.get(4..).unwrap_or_default();
-    for i in 0..count.min(MAX_SUBTABLES) {
-        let (Some(length), Some(coverage)) = (u16_at(rest, 2), u16_at(rest, 4)) else {
+    // Fonts for old Apple computers have another header.
+    let is_old = u32_at(table, 0) == Some(0x0001_0000);
+    let (count, mut rest) = if is_old {
+        (u32_at(table, 4), table.get(8..))
+    } else {
+        let count = u16_at(table, 2).filter(|_| u16_at(table, 0) == Some(0));
+        (count.map(u32::from), table.get(4..))
+    };
+    for i in 0..count.unwrap_or(0).min(MAX_SUBTABLES) {
+        let Some(table) = rest else {
             break;
         };
-        // Pairs, horizontal, and neither limits nor vertical shifts.
-        if coverage & 0xff07 == 1 {
-            subtables.push(rest.get(6..).unwrap_or_default());
+        let (length, flags) = if is_old {
+            (u32_at(table, 0), u16_at(table, 4))
+        } else {
+            (u16_at(table, 2).map(u32::from), u16_at(table, 4))
+        };
+        let (Some(length), Some(flags)) = (length, flags) else {
+            break;
+        };
+        // Neither vertical text nor shifts, nor limits.
+        let (is_wanted, format, start) = if is_old {
+            (flags >> 8 == 0, flags & 0xff, 8)
+        } else {
+            (flags & 7 == 1, flags >> 8, 6)
+        };
+        if is_wanted {
+            subtables.push(Subtable {
+                format,
+                table,
+                start,
+            });
         }
         // The length of the last one can be too large for its field.
-        if i + 1 < count {
-            rest = rest.get(usize::from(length).max(6)..).unwrap_or_default();
+        if i + 1 < count.unwrap_or(0) {
+            rest = table.get((length as usize).max(start)..);
         }
     }
     subtables
 }
 
-fn find(table: &[u8], (a, b): (u16, u16)) -> Option<f64> {
-    let count = usize::from(u16_at(table, 0)?);
-    let wanted = u32::from(a) << 16 | u32::from(b);
-    let pair = |i: usize| u32_at(table, 8 + 6 * i);
-    let i = partition(count, |i| pair(i).is_some_and(|pair| pair < wanted));
-    let record = slice(table, 8 + 6 * i, 6).filter(|_| i < count)?;
-    (u32_at(record, 0)? == wanted).then(|| i16_at(record, 4).map(f64::from))?
+impl Subtable<'_> {
+    fn find(&self, (left, right): (u16, u16)) -> Option<i16> {
+        let Self { table, start, .. } = *self;
+        match self.format {
+            // A list of pairs.
+            0 => {
+                let count = usize::from(u16_at(table, start)?);
+                let wanted = u32::from(left) << 16 | u32::from(right);
+                let place = |i: usize| start + 8 + 6 * i;
+                let i = search(count, |i| Some(u32_at(table, place(i))?.cmp(&wanted)))?;
+                i16_at(table, place(i) + 4)
+            }
+            // Classes of glyphs. Their numbers are offsets, which are added.
+            2 => {
+                let class = |position: usize, glyph: u16| {
+                    let classes = table.get(usize::from(u16_at(table, position)?)..)?;
+                    let index = glyph.checked_sub(u16_at(classes, 0)?);
+                    let index = index.filter(|index| Some(*index) < u16_at(classes, 2));
+                    u16_at(classes, 4 + 2 * usize::from(index?)).map(usize::from)
+                };
+                let sum =
+                    class(start + 2, left).unwrap_or(0) + class(start + 4, right).unwrap_or(0);
+                i16_at(table, sum.max(usize::from(u16_at(table, start + 6)?)))
+            }
+            _ => None,
+        }
+    }
 }
