@@ -11,7 +11,21 @@ use crate::script::{BorderStyle, Style};
 ///
 /// Font sizes, outlines, shadows and spacing are the same in all scripts: they
 /// are for a screen that is 288 units high.
+///
+/// [`StyleOverrides::default`] changes nothing, so begin with that:
+///
+/// ```
+/// use ass_tracer::{Renderer, StyleOverrides};
+///
+/// let mut overrides = StyleOverrides::default();
+/// overrides.size = 1.5;
+/// overrides.font_name = Some("Moonforge Sans".to_owned());
+///
+/// let mut renderer = Renderer::new(1920, 1080);
+/// renderer.set_overrides(overrides);
+/// ```
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct StyleOverrides {
     /// By how much everything is larger, 1.0 is the normal size.
     pub size: f64,

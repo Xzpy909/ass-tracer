@@ -69,19 +69,15 @@ fn whole_script() {
     assert_eq!(sign.border_style, BorderStyle::Box);
     assert_eq!(sign.alignment, 8);
 
-    assert_eq!(
-        script.events[0],
-        Event {
-            layer: 1,
-            start: 1000,
-            end: 3500,
-            style: "Default".into(),
-            name: "Calypso".into(),
-            margin_r: 5,
-            text: r"Hello, {\i1}you{\i0}, there".into(),
-            ..Event::default()
-        }
-    );
+    let mut expected = Event::default();
+    expected.layer = 1;
+    expected.start = 1000;
+    expected.end = 3500;
+    expected.style = "Default".into();
+    expected.name = "Calypso".into();
+    expected.margin_r = 5;
+    expected.text = r"Hello, {\i1}you{\i0}, there".into();
+    assert_eq!(script.events[0], expected);
     assert!(script.events[1].comment);
     assert_eq!(script.events[1].read_order, 1);
 }
@@ -113,13 +109,9 @@ fn encodings_and_line_endings_do_not_matter() {
 fn invalid_unicode_is_reported() {
     let script = Script::parse(b"[Script Info]\nTitle: \xe8\n");
     assert_eq!(script.info.header("Title"), Some("\u{fffd}"));
-    assert_eq!(
-        script.warnings,
-        [Warning {
-            line: 1,
-            kind: WarningKind::Encoding
-        }]
-    );
+    assert_eq!(script.warnings.len(), 1);
+    let warning = &script.warnings[0];
+    assert_eq!((warning.line, warning.kind), (1, WarningKind::Encoding));
 }
 
 #[test]
@@ -317,19 +309,15 @@ fn embedded_files() {
 #[test]
 fn matroska_packets() {
     let event = Event::from_matroska(b"7,2,Sign,,0,0,30,,Hello, {\\b1}you\r\n", 5000, 1500);
-    assert_eq!(
-        event,
-        Some(Event {
-            read_order: 7,
-            layer: 2,
-            start: 5000,
-            end: 6500,
-            style: "Sign".into(),
-            margin_v: 30,
-            text: r"Hello, {\b1}you".into(),
-            ..Event::default()
-        })
-    );
+    let mut expected = Event::default();
+    expected.read_order = 7;
+    expected.layer = 2;
+    expected.start = 5000;
+    expected.end = 6500;
+    expected.style = "Sign".into();
+    expected.margin_v = 30;
+    expected.text = r"Hello, {\b1}you".into();
+    assert_eq!(event, Some(expected));
     assert_eq!(Event::from_matroska(b"1,2,Sign", 0, 1), None);
     assert_eq!(Event::from_matroska(b"", 0, 1), None);
     let late = Event::from_matroska(b"1,0,,,,,,,", i64::MAX, 5).unwrap();

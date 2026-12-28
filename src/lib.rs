@@ -41,6 +41,21 @@
 //!     [TextItem::Tag(Tag::Alignment(Some(8))), TextItem::Text("Hello")],
 //! );
 //! ```
+//!
+//! # What can be added later
+//!
+//! New versions can add tags, warnings and settings without breaking apps.
+//! That is why the compiler asks for a `_` arm when you `match` on types such
+//! as [`Tag`], and why types such as [`StyleOverrides`], [`Margins`], [`Event`]
+//! and [`Style`] cannot be written out field by field. Make one with `default()`
+//! and change its fields:
+//!
+//! ```
+//! use ass_tracer::StyleOverrides;
+//!
+//! let mut overrides = StyleOverrides::default();
+//! overrides.raised = 0.1;
+//! ```
 
 mod blur;
 mod buffer;
