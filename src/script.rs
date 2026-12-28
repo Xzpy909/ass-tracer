@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use crate::color::{Color, Rgb};
+use crate::color::{Color, ColorSpace, Rgb};
 use crate::embedded::{Decoder, EmbeddedFile, is_data};
 use crate::events::Events;
 use crate::number::{float, int};
@@ -301,6 +301,16 @@ impl ScriptInfo {
             (None, Some(y)) => (scale(y, 4, 3), y),
             (None, None) => (384, 288),
         }
+    }
+
+    /// The colour space from `YCbCr Matrix`. It is that of BT.601 if the header
+    /// is missing. If there is none, colours are used as they are.
+    ///
+    /// This is not the colour space of the video. For that one, see
+    /// [`Renderer::set_color_space`](crate::Renderer::set_color_space).
+    pub fn color_space(&self) -> Option<ColorSpace> {
+        let header = self.header("YCbCr Matrix").map_or("", str::trim);
+        ColorSpace::parse(if header.is_empty() { "TV.601" } else { header })
     }
 
     /// The value of a header, by its name in any case. The last one counts.

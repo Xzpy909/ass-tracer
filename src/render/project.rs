@@ -1,7 +1,7 @@
 //! Turning and slanting letters.
 
-use super::Scale;
 use super::event::Look;
+use super::scale::Scale;
 use crate::drawing::Point;
 
 /// The distance of the eye from the screen, in pixels of the video.

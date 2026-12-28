@@ -37,11 +37,11 @@ mod script;
 mod tags;
 mod unicode;
 
-pub use color::{Color, Rgb};
+pub use color::{Color, ColorMatrix, ColorSpace, Rgb};
 pub use drawing::{DrawCommand, Point, parse_drawing};
 pub use embedded::EmbeddedFile;
 pub use events::Events;
-pub use render::{Frame, Layer, Mask, Rect, Renderer};
+pub use render::{Frame, Layer, Margins, Mask, Rect, Renderer, StyleOverrides};
 pub use script::{
     BorderStyle, Effect, Event, Script, ScriptInfo, Style, Warning, WarningKind, WrapStyle,
 };

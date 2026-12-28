@@ -2,8 +2,8 @@
 
 use std::ops::Range;
 
-use super::Scale;
 use super::event::{Format, Karaoke, Look, Moment, Program, Symbol};
+use super::scale::Scale;
 use super::text::{Shape, Shaped};
 use crate::drawing::Point;
 use crate::font::{Font, FontSet};
@@ -38,6 +38,8 @@ pub(super) struct Letter {
     pub(super) x: f64,
     pub(super) y: f64,
     pub(super) advance: f64,
+    /// The length of a line below it. Extra space after it does not get any.
+    pub(super) line: f64,
     pub(super) ascent: f64,
     pub(super) descent: f64,
     /// The left and right edge of the shape, from there.
@@ -250,8 +252,8 @@ impl Arrangement {
         } else {
             let edge = f64::from(program.margins[2]);
             let y = match row {
-                0 => scale.bottom_edge(edge),
-                1 => scale.middle(scale.play_y / 2.0),
+                0 => scale.bottom_edge(edge, max.y - min.y),
+                1 => scale.middle(),
                 _ => scale.top_edge(edge),
             };
             Point {
@@ -260,6 +262,7 @@ impl Arrangement {
             }
         };
         let mut rows = None;
+        let (play_x, play_y) = scale.play_res();
         // Scrolling is never faster than one pixel of the video at a time.
         let shift =
             |delay: i32, unit: f64| time / ((f64::from(delay) / unit).max(1.0).floor() * unit);
@@ -272,7 +275,7 @@ impl Arrangement {
                 start.x = if left_to_right {
                     scale.across(shift) - (max.x - min.x)
                 } else {
-                    scale.across(scale.play_x - shift)
+                    scale.across(play_x - shift)
                 };
             }
             Some(Effect::Scroll {
@@ -283,15 +286,15 @@ impl Arrangement {
             }) => {
                 let shift = shift(delay, scale.blur_y.recip() * scale.y);
                 let bottom = if top == 0 && bottom == 0 {
-                    scale.play_y
+                    play_y
                 } else {
                     f64::from(bottom)
                 };
                 let top = f64::from(top);
                 start.y = if up {
-                    scale.middle(bottom - shift) - min.y
+                    scale.down(bottom - shift) - min.y
                 } else {
-                    scale.middle(top + shift) - max.y
+                    scale.down(top + shift) - max.y
                 };
                 let row = |y: f64| scale.down(y).round() as i32;
                 rows = Some((row(top), row(bottom)));
@@ -344,6 +347,7 @@ impl Default for Letter {
             x: 0.0,
             y: 0.0,
             advance: 0.0,
+            line: 0.0,
             ascent: 0.0,
             descent: 0.0,
             edges: (0.0, 0.0),
@@ -388,6 +392,7 @@ fn character(
             edges = Some((a.min(left), b.max(right)));
         }
     }
+    letter.line = letter.advance;
     if !glyphs.is_empty() {
         letter.advance += round(look.spacing * scale.x / scale.aspect * look.scale.x);
     }

@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::overrides::StyleOverrides;
 use crate::color::{Color, Rgb};
 use crate::drawing::{DrawCommand, Point};
 use crate::font::FontSet;
@@ -315,16 +316,25 @@ impl Program {
     pub(super) fn new(
         script: &Script,
         event: &Event,
+        overrides: &StyleOverrides,
         fonts: &mut FontSet,
         drawings: &mut Drawings,
     ) -> Self {
-        let style = script.style(&event.style);
         let (width, height) = script.info.play_res();
         let margin = |own: i32, style: i32| if own == 0 { style } else { own };
         let effect = event.effect();
+        let items = parse_text(&event.text);
+        let is_placed = effect.is_some() || items.iter().any(places);
+        // Viewers can only change those that do not have an exact place.
+        let overrides = Some(overrides).filter(|_| !is_placed);
+        let mut style = script.style(&event.style).into_owned();
+        if let Some(overrides) = overrides {
+            overrides.apply(&mut style, f64::from(height));
+        }
         let mut reader = Reader {
             script,
             style: &style,
+            overrides,
             fonts,
             drawings,
             alignment: None,
@@ -344,7 +354,7 @@ impl Program {
                     margin(event.margin_v, style.margin_v),
                 ],
                 movable: effect.is_none(),
-                is_placed: false,
+                is_placed,
                 whole_text: style.encoding == -1,
                 effect,
                 steps: Vec::new(),
@@ -362,7 +372,7 @@ impl Program {
         };
         let start = Format::new(&style, reader.fonts);
         reader.program.starts.push(start);
-        for item in parse_text(&event.text) {
+        for item in items {
             reader.item(item);
         }
         let (alignment, has_karaoke) = (reader.alignment, reader.has_karaoke);
@@ -499,6 +509,7 @@ impl Program {
 struct Reader<'a> {
     script: &'a Script,
     style: &'a Style,
+    overrides: Option<&'a StyleOverrides>,
     fonts: &'a mut FontSet,
     drawings: &'a mut Drawings,
     alignment: Option<u8>,
@@ -554,15 +565,6 @@ impl Reader<'_> {
     fn tag(&mut self, tag: &Tag, ramp: Option<usize>) {
         let style = self.style;
         let program = &mut self.program;
-        program.is_placed |= matches!(
-            tag,
-            Tag::Position(_)
-                | Tag::Move { .. }
-                | Tag::Origin(_)
-                | Tag::Clip { .. }
-                | Tag::Drawing(_)
-                | Tag::BaselineOffset(_)
-        );
         let steps = &mut program.steps;
         let mut change = |change: Change| steps.push(Step::Change(change, ramp));
         // What goes back to the style does so at once.
@@ -675,7 +677,11 @@ impl Reader<'_> {
             Tag::Reset(name) => {
                 let mut start = 0;
                 if let Some(named) = name.and_then(|name| self.script.named_style(name)) {
-                    program.starts.push(Format::new(named, self.fonts));
+                    let mut named = named.clone();
+                    if let Some(overrides) = self.overrides {
+                        overrides.apply(&mut named, program.screen.y);
+                    }
+                    program.starts.push(Format::new(&named, self.fonts));
                     start = program.starts.len() - 1;
                 }
                 change(Change::Everything(start));
@@ -752,6 +758,23 @@ impl Reader<'_> {
     }
 }
 
+/// Whether a tag means that the event has an exact place.
+fn places(item: &TextItem) -> bool {
+    fn is_exact(tag: &Tag) -> bool {
+        match tag {
+            Tag::Position(_)
+            | Tag::Move { .. }
+            | Tag::Origin(_)
+            | Tag::Clip { .. }
+            | Tag::Drawing(_)
+            | Tag::BaselineOffset(_) => true,
+            Tag::Transform { tags, .. } => tags.iter().any(is_exact),
+            _ => false,
+        }
+    }
+    matches!(item, TextItem::Tag(tag) if is_exact(tag))
+}
+
 /// The parts that a tag is about.
 fn on(axis: Axis, x: Number, y: Number) -> impl Iterator<Item = Number> {
     let x = (axis != Axis::Y).then_some(x);
@@ -823,6 +846,7 @@ mod tests {
         Program::new(
             &Script::default(),
             &event,
+            &StyleOverrides::default(),
             &mut fonts,
             &mut Drawings::default(),
         )

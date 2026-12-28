@@ -6,9 +6,11 @@ mod glyphs;
 mod kept;
 mod layer;
 mod layout;
+mod overrides;
 mod paint;
 mod project;
 mod runs;
+mod scale;
 mod text;
 mod threads;
 
@@ -16,6 +18,7 @@ use std::cmp::Reverse;
 use std::num::NonZero;
 use std::thread;
 
+use crate::color::{ColorSpace, Conversion};
 use crate::font::FontSet;
 use crate::raster::Area;
 use crate::script::{Script, ScriptInfo, Style};
@@ -23,8 +26,11 @@ use event::Drawings;
 use glyphs::Tools;
 use kept::{Job, Kept, Shared};
 pub use layer::{Layer, Mask};
+pub use overrides::StyleOverrides;
 use paint::Changes;
 use runs::Store;
+pub use scale::Margins;
+use scale::Scale;
 use threads::share;
 
 /// Sizes have to fit into the coordinates used for drawing.
@@ -87,13 +93,16 @@ impl Frame {
 /// text that is written from right to left, runs of different formatting go
 /// from left to right, unless the style has the encoding -1.
 ///
-/// Colours are those of the script. Players usually have to adapt them to the
-/// video when the script has a `YCbCr Matrix` header.
+/// Colours are those of the script, unless [`Renderer::set_color_space`] says
+/// what the video is like.
 #[derive(Debug)]
 pub struct Renderer {
     width: u32,
     height: u32,
     video_size: Option<(u32, u32)>,
+    margins: Margins,
+    overrides: StyleOverrides,
+    color_space: Option<ColorSpace>,
     fonts: FontSet,
     threads: usize,
     /// The script that is drawn, as far as all events depend on it.
@@ -118,70 +127,18 @@ struct Known {
     events: u64,
 }
 
-/// How script coordinates relate to pixels.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Scale {
-    /// Pixels per unit of the script.
-    x: f64,
-    y: f64,
-    border_x: f64,
-    border_y: f64,
-    /// Pixels per pixel of the video that the script was made for.
-    blur_x: f64,
-    blur_y: f64,
-    /// By how much wider everything has to be than its height suggests.
-    aspect: f64,
-    /// The size of the area that positions refer to.
-    play_x: f64,
-    play_y: f64,
-    /// Where that area starts.
-    left: f64,
-    top: f64,
-}
-
-/// Everything is in pixels here, but before the correction for pixels that are
-/// not square.
-impl Scale {
-    fn across(&self, x: f64) -> f64 {
-        (x * self.x + self.left) / self.aspect
-    }
-
-    fn down(&self, y: f64) -> f64 {
-        y * self.y + self.top
-    }
-
-    /// A distance from an edge of the screen.
-    fn left_edge(&self, x: f64) -> f64 {
-        self.across(x)
-    }
-
-    fn right_edge(&self, x: f64) -> f64 {
-        self.across(self.play_x - x)
-    }
-
-    fn top_edge(&self, y: f64) -> f64 {
-        self.down(y)
-    }
-
-    fn bottom_edge(&self, y: f64) -> f64 {
-        self.down(self.play_y - y)
-    }
-
-    /// A height between the edges.
-    fn middle(&self, y: f64) -> f64 {
-        self.down(y)
-    }
-}
-
 impl Renderer {
-    /// Creates a renderer for frames of this size, which is the size at which
-    /// the video is shown.
+    /// Creates a renderer for pictures of this size, which is the size at which
+    /// the video is shown, unless there are [margins](Self::set_margins).
     pub fn new(width: u32, height: u32) -> Self {
         let (width, height) = (width.clamp(1, MAX_SIDE), height.clamp(1, MAX_SIDE));
         Self {
             width,
             height,
             video_size: None,
+            margins: Margins::default(),
+            overrides: StyleOverrides::default(),
+            color_space: None,
             fonts: FontSet::default(),
             threads: thread::available_parallelism().map_or(1, NonZero::get),
             known: None,
@@ -195,11 +152,49 @@ impl Renderer {
         }
     }
 
+    /// Changes the size of the pictures, for example when a window does.
+    pub fn set_size(&mut self, width: u32, height: u32) {
+        let (width, height) = (width.clamp(1, MAX_SIDE), height.clamp(1, MAX_SIDE));
+        if (width, height) != (self.width, self.height) {
+            (self.width, self.height) = (width, height);
+            self.start_again();
+            self.kept.clear();
+            self.changes = Changes::new(width, height);
+            self.picture = Frame::default();
+            self.has_changed = true;
+        }
+    }
+
+    /// Says where the video is in the pictures, if it does not fill them.
+    pub fn set_margins(&mut self, margins: Margins) {
+        self.margins = margins;
+        self.start_again();
+    }
+
+    /// Changes how ordinary subtitles look, for viewers who want them larger,
+    /// for example.
+    pub fn set_overrides(&mut self, overrides: StyleOverrides) {
+        self.overrides = overrides;
+        self.start_again();
+    }
+
     /// Sets the size at which the video is stored. It matters for videos with
     /// pixels that are not square, and for scripts whose outlines are not
     /// scaled.
     pub fn set_video_size(&mut self, width: u32, height: u32) {
         self.video_size = Some((width, height)).filter(|(w, h)| *w > 0 && *h > 0);
+        self.start_again();
+    }
+
+    /// Says how the video stores its colours, so that those of the subtitles
+    /// can be changed in the way that old scripts expect.
+    ///
+    /// The first renderer for ASS subtitles calculated as if every video were
+    /// in BT.601, and the header `YCbCr Matrix` was added later to make that
+    /// clear. Without this call, or with `None` for videos that are stored as
+    /// red, green and blue, all colours stay as they are in the script.
+    pub fn set_color_space(&mut self, video: Option<ColorSpace>) {
+        self.color_space = video;
         self.known = None;
     }
 
@@ -311,6 +306,15 @@ impl Renderer {
         }
     }
 
+    /// Forgets everything about the events that are visible, also which ones
+    /// have made room for others.
+    fn start_again(&mut self) {
+        self.known = None;
+        for kept in &mut self.kept {
+            kept.home = None;
+        }
+    }
+
     fn screen(&self) -> Area {
         Area {
             x0: 0,
@@ -324,13 +328,15 @@ impl Renderer {
     fn prepare(&mut self, script: &Script, time: i64) {
         self.choose_events(script, time);
         let screen = self.screen();
-        let scale = self.scale(script);
+        let scales = self.scales(script);
         let mut shared = Shared {
             script,
             fonts: &mut self.fonts,
             store: &mut self.store,
-            scales: [scale; 2],
+            overrides: &self.overrides,
+            scales,
             screen,
+            colors: Conversion::new(script.info.color_space(), self.color_space),
         };
         for kept in &mut self.kept {
             kept.update(&mut shared, time);
@@ -380,7 +386,7 @@ impl Renderer {
 
         let old = std::mem::take(&mut self.kept);
         let mut old: Vec<Option<Kept>> = old.into_iter().map(Some).collect();
-        let scale = self.scale(script);
+        let scales = self.scales(script);
         // Most of the time, the next one is the one after the last one.
         let mut next = 0;
         for index in visible {
@@ -408,8 +414,10 @@ impl Renderer {
                         script,
                         fonts: &mut self.fonts,
                         store: &mut self.store,
-                        scales: [scale; 2],
+                        overrides: &self.overrides,
+                        scales,
                         screen: Area::default(),
+                        colors: None,
                     };
                     let mut kept = Kept::new(index, event, &mut shared, &mut self.drawings);
                     if let Some(known) = known {
@@ -426,33 +434,10 @@ impl Renderer {
         }
     }
 
-    fn scale(&self, script: &Script) -> Scale {
-        let (width, height) = (f64::from(self.width), f64::from(self.height));
-        let (play_x, play_y) = script.info.play_res();
-        let (play_x, play_y) = (f64::from(play_x), f64::from(play_y));
-        let (x, y) = (width / play_x, height / play_y);
-        let video = script.info.layout_res.or(self.video_size);
-        let (video_x, video_y) = video.map_or((x, y), |(w, h)| {
-            (width / f64::from(w), height / f64::from(h))
-        });
-        let scaled = script.info.scaled_border_and_shadow;
-        Scale {
-            x,
-            y,
-            border_x: if scaled { x } else { video_x },
-            border_y: if scaled { y } else { video_y },
-            blur_x: video_x,
-            blur_y: video_y,
-            aspect: if video.is_some() {
-                video_x / video_y
-            } else {
-                1.0
-            },
-            play_x,
-            play_y,
-            left: 0.0,
-            top: 0.0,
-        }
+    fn scales(&self, script: &Script) -> [Scale; 2] {
+        let picture = (self.width, self.height);
+        let stored = self.video_size;
+        Scale::new(&script.info, picture, self.margins, stored, &self.overrides)
     }
 }
 

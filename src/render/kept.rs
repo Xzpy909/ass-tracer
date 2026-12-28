@@ -3,16 +3,17 @@
 
 use std::sync::{Arc, OnceLock};
 
-use super::Scale;
 use super::event::{Drawings, Format, Look, Moment, Program, Symbol};
 use super::glyphs::{Later, Manner, Pen, STEPS, Shape, Tools};
 use super::layout::{Arrangement, Place};
+use super::overrides::StyleOverrides;
 use super::paint::{Layer, without};
 use super::project::{Local, Turn};
 use super::runs::{Effects, Layers, Letter, MissingLetter, Run, Slab, Store, View};
+use super::scale::Scale;
 use super::text::{Shaped, has_same_glyphs};
 use crate::blur;
-use crate::color::{Color, Rgb};
+use crate::color::{Color, Conversion, Rgb};
 use crate::drawing::Point;
 use crate::font::FontSet;
 use crate::raster::{Area, Mask};
@@ -37,9 +38,22 @@ pub(super) struct Shared<'a> {
     pub(super) script: &'a Script,
     pub(super) fonts: &'a mut FontSet,
     pub(super) store: &'a mut Store,
+    pub(super) overrides: &'a StyleOverrides,
     /// For events that are exactly placed, and for the others.
     pub(super) scales: [Scale; 2],
     pub(super) screen: Area,
+    /// What to do with colours before they are painted.
+    pub(super) colors: Option<Conversion>,
+}
+
+impl Shared<'_> {
+    /// Makes a colour more transparent, and turns that into how opaque it is.
+    fn faded(&self, color: Color, fade: u8) -> (Rgb, u8) {
+        let visible = u32::from(255 - color.alpha) * u32::from(255 - fade);
+        let rgb = color.rgb;
+        let rgb = self.colors.map_or(rgb, |colors| colors.apply(rgb));
+        (rgb, ((visible + 127) / 255) as u8)
+    }
 }
 
 /// An event that is visible.
@@ -151,7 +165,13 @@ impl Kept {
         Self {
             index,
             event: event.clone(),
-            program: Program::new(shared.script, event, shared.fonts, drawings),
+            program: Program::new(
+                shared.script,
+                event,
+                shared.overrides,
+                shared.fonts,
+                drawings,
+            ),
             moment: Moment::default(),
             before: Moment::default(),
             shaped: Shaped::default(),
@@ -252,7 +272,7 @@ impl Kept {
         if self.stale >= Stale::Runs {
             self.find_runs(shared, scale, &place);
         }
-        let limits = self.pieces(shared.screen, scale, &place);
+        let limits = self.pieces(scale, &place);
         let limits = limits.into_iter().fold(Area::default(), |a, b| a.union(&b));
         let now = shared.store.now();
         for kept in &mut self.runs {
@@ -319,12 +339,12 @@ impl Kept {
     }
 
     /// The parts of the screen where the event can be seen.
-    fn pieces(&self, screen: Area, scale: Scale, place: &Place) -> [Area; 4] {
-        let mut limits = screen;
+    fn pieces(&self, scale: Scale, place: &Place) -> [Area; 4] {
+        let mut limits = scale.visible;
         let mut hole = Area::default();
         if let Some(clip) = self.moment.clip {
             let [x0, y0, x1, y1] = clip.rect;
-            let column = |x: f64| (x * scale.x + scale.left).round() as i32;
+            let column = |x: f64| scale.column(x).round() as i32;
             let row = |y: f64| scale.down(y).round() as i32;
             let rect = Area {
                 x0: column(x0),
@@ -356,7 +376,7 @@ impl Kept {
         let time = (time - self.event.start) as f64;
         let mut place = self.place;
         place.shift(self.shift);
-        let pieces = self.pieces(shared.screen, scale, &place);
+        let pieces = self.pieces(scale, &place);
         let has_hole = self.moment.clip.is_some_and(|clip| clip.inverse);
         let pieces = &pieces[..if has_hole { 4 } else { 1 }];
 
@@ -365,7 +385,7 @@ impl Kept {
         layers.clear();
         let fade = self.moment.fade;
         let mut paint = |mask: &Arc<Mask>, at: (i32, i32), color: Color, columns: (i32, i32)| {
-            let (color, opacity) = faded(color, fade);
+            let (color, opacity) = shared.faded(color, fade);
             let own = mask.area.moved(at.0, at.1);
             for piece in pieces {
                 let mut area = own.intersect(piece);
@@ -433,7 +453,7 @@ impl Kept {
             paint(mask, pixel, color, everywhere);
         }
         self.clip_layers(&mut layers, shared.screen, scale, tools);
-        self.add_box(&mut layers, shared.screen, scale, &place);
+        self.add_box(&mut layers, shared, scale, &place);
         self.layers = layers;
         true
     }
@@ -488,7 +508,7 @@ impl Kept {
             let limits = needed.grown(spare, spare).intersect(&screen);
             tools.polygons.clear();
             clip.path.flatten(&mut tools.polygons, |p| Point {
-                x: p.x * scale.x + scale.left,
+                x: scale.column(p.x),
                 y: scale.down(p.y),
             });
             let around = tools.polygons.bounds().map(Area::around);
@@ -513,7 +533,7 @@ impl Kept {
     }
 
     /// Puts a box behind everything, if the style asks for it.
-    fn add_box(&mut self, layers: &mut Vec<Layer>, screen: Area, scale: Scale, place: &Place) {
+    fn add_box(&mut self, layers: &mut Vec<Layer>, shared: &Shared, scale: Scale, place: &Place) {
         let Some((by, color)) = self.moment.event_box else {
             return;
         };
@@ -521,7 +541,7 @@ impl Kept {
         let area = place
             .area
             .grown(room(by.x * scale.border_x), room(by.y * scale.border_y));
-        let visible = area.intersect(&screen);
+        let visible = area.intersect(&shared.screen);
         let own = visible.moved(-visible.x0, -visible.y0);
         let is_right = |mask: &Mask| mask.area.width() >= own.width() && mask.area.y1 == own.y1;
         if !is_right(&self.event_box) {
@@ -529,7 +549,7 @@ impl Kept {
             mask.data.fill(255);
             self.event_box = Arc::new(mask);
         }
-        let (color, opacity) = faded(color, self.moment.fade);
+        let (color, opacity) = shared.faded(color, self.moment.fade);
         let layer = Layer {
             mask: Arc::clone(&self.event_box),
             x: visible.x0,
@@ -833,7 +853,7 @@ impl Builder<'_> {
                         y: -(position + thickness / 2.0) * size.y,
                     },
                     max: Point {
-                        x: letter.advance * aspect,
+                        x: letter.line * aspect,
                         y: -(position - thickness / 2.0) * size.y,
                     },
                     at,
@@ -948,10 +968,4 @@ fn minus(a: Point, b: Point) -> Point {
 /// The closest step of a pixel.
 fn steps(v: f64) -> i32 {
     (v * f64::from(STEPS)).round().clamp(-1e9, 1e9) as i32
-}
-
-/// Makes a colour more transparent, and turns that into how opaque it is.
-fn faded(color: Color, fade: u8) -> (Rgb, u8) {
-    let visible = u32::from(255 - color.alpha) * u32::from(255 - fade);
-    (color.rgb, ((visible + 127) / 255) as u8)
 }

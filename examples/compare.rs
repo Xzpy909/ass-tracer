@@ -1,5 +1,6 @@
 //! Draws scripts with this library and with libass, and says how much the
-//! pictures differ. A line `; Moments: 500 1500` in a script says when to look.
+//! pictures differ. A line `; Moments: 500 1500` in a script says when to look,
+//! and one like `; Options: margins=0,60,0,60 usable` what the player does.
 //!
 //! ```text
 //! cc -O2 tools/libass_render.c -o target/libass_render $(pkg-config --cflags --libs libass)
@@ -13,7 +14,7 @@ use std::error::Error;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
-use ass_tracer::{Renderer, Script};
+use ass_tracer::{BorderStyle, Color, Margins, Renderer, Rgb, Script, StyleOverrides};
 
 /// The height of the pictures. The width follows from the script.
 const HEIGHT: u32 = 720;
@@ -42,10 +43,11 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
         let name = name.to_string_lossy().into_owned();
         let data = std::fs::read(path)?;
         let text = String::from_utf8_lossy(&data);
-        let moments = text
-            .lines()
-            .find_map(|line| line.strip_prefix("; Moments:"));
-        let moments: Vec<&str> = moments.unwrap_or("0").split_whitespace().collect();
+        let words = |start: &str| -> Vec<&str> {
+            let line = text.lines().find_map(|line| line.strip_prefix(start));
+            line.unwrap_or_default().split_whitespace().collect()
+        };
+        let (moments, options) = (words("; Moments:"), words("; Options:"));
         let script = Script::parse(&data);
         let (x, y) = script.info.play_res();
         let width = (HEIGHT * x).div_ceil(y);
@@ -56,11 +58,14 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
             renderer.add_font(data);
         }
         renderer.add_script_fonts(&script);
+        set_options(&mut renderer, &options)?;
         let output = folder.join(&name);
         let done = Command::new(libass)
             .args([path, &width.to_string(), &HEIGHT.to_string(), fonts])
             .arg(&output)
             .args(&moments)
+            .arg("--")
+            .args(&options)
             .status()?;
         if !done.success() {
             return Err(format!("{libass} cannot draw {path}").into());
@@ -95,6 +100,68 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// Does what tools/libass_render.c does.
+fn set_options(renderer: &mut Renderer, options: &[&str]) -> Result<(), Box<dyn Error>> {
+    let mut margins = Margins::default();
+    let mut overrides = StyleOverrides::default();
+    for option in options {
+        let (name, value) = option.split_once('=').unwrap_or((option, ""));
+        match name {
+            "margins" => {
+                let sides: Vec<i32> = value.split(',').map(str::parse).collect::<Result<_, _>>()?;
+                let [left, top, right, bottom] = sides[..] else {
+                    return Err("there are four margins".into());
+                };
+                margins = Margins {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                    ..margins
+                };
+            }
+            "usable" => margins.usable = true,
+            "size" => overrides.size = value.parse()?,
+            "raised" => overrides.raised = value.parse()?,
+            "style" => {
+                let color = |r, g, b, alpha| {
+                    Some(Color {
+                        rgb: Rgb { r, g, b },
+                        alpha,
+                    })
+                };
+                overrides = StyleOverrides {
+                    font_name: Some("TeXGyreTermes".into()),
+                    font_size: Some(24.0),
+                    primary: color(255, 255, 0, 0),
+                    secondary: color(0, 255, 255, 0),
+                    outline_color: color(0, 0, 128, 0),
+                    shadow_color: color(64, 0, 64, 128),
+                    weight: Some(700),
+                    italic: Some(true),
+                    underline: Some(true),
+                    strike_out: Some(false),
+                    scale_x: Some(1.1),
+                    scale_y: Some(0.9),
+                    spacing: Some(1.0),
+                    border_style: Some(BorderStyle::Outline),
+                    outline: Some(3.0),
+                    shadow: Some(2.0),
+                    alignment: Some(1),
+                    margin_l: Some(40),
+                    margin_r: Some(20),
+                    margin_v: Some(30),
+                    ..overrides
+                }
+            }
+            _ => return Err(format!("unknown option {option}").into()),
+        }
+    }
+    renderer.set_margins(margins);
+    renderer.set_overrides(overrides);
+    Ok(())
 }
 
 /// What the picture looks like in front of grey, without alpha.

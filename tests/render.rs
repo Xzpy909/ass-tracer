@@ -1,112 +1,9 @@
 //! Drawing through the public interface, with a font made for these tests.
 
-use ass_tracer::{Frame, Rect, Renderer, Rgb, Script};
+mod common;
 
-/// Builds a font in which every letter is a block 800 wide and 700 high, 100
-/// away from the left, on a grid of 1000. Lines reach from 800 above the
-/// baseline to 200 below it, so a font size of 10 gives blocks of 8 by 7.
-fn font(family: &str) -> Vec<u8> {
-    font_with(family, None)
-}
-
-fn words(values: &[i16]) -> Vec<u8> {
-    values.iter().flat_map(|v| v.to_be_bytes()).collect()
-}
-
-/// The same with another table.
-fn font_with(family: &str, extra: Option<(&'static [u8; 4], Vec<u8>)>) -> Vec<u8> {
-    let mut head = vec![0; 54];
-    head[18..20].copy_from_slice(&1000u16.to_be_bytes());
-    head[36..44].copy_from_slice(&words(&[0, -200, 1000, 800]));
-    let mut hhea = vec![0; 36];
-    hhea[4..8].copy_from_slice(&words(&[800, -200]));
-    hhea[34..36].copy_from_slice(&2u16.to_be_bytes());
-    let maxp = words(&[0, 0, 2]);
-    let hmtx = words(&[1000, 0, 1000, 100]);
-
-    // One contour with four points, all of them two bytes per coordinate.
-    let mut glyf = words(&[1, 100, 0, 900, 700, 3, 0]);
-    glyf.extend([1; 4]);
-    glyf.extend(words(&[100, 0, 800, 0, 0, 700, 0, -700]));
-    // Glyph 0 is empty.
-    let loca = words(&[0, 0, (glyf.len() / 2) as i16]);
-
-    let mut cmap = words(&[0, 1, 1, 0, 0, 12, 0, 262, 0]);
-    cmap.extend((0..=255u8).map(|c| u8::from(c.is_ascii_graphic())));
-
-    let name: Vec<u8> = family.encode_utf16().flat_map(u16::to_be_bytes).collect();
-    let mut names = words(&[0, 1, 18, 3, 1, 0x409, 1, name.len() as i16, 0]);
-    names.extend(name);
-
-    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
-        (b"cmap", cmap),
-        (b"glyf", glyf),
-        (b"head", head),
-        (b"hhea", hhea),
-        (b"hmtx", hmtx),
-        (b"loca", loca),
-        (b"maxp", maxp),
-        (b"name", names),
-    ];
-    tables.extend(extra);
-    let mut directory = words(&[1, 0, tables.len() as i16, 0, 0, 0]);
-    let mut body = Vec::new();
-    let start = 12 + 16 * tables.len();
-    for (tag, table) in tables {
-        directory.extend(tag);
-        directory.extend([0; 4]);
-        directory.extend(((start + body.len()) as u32).to_be_bytes());
-        directory.extend((table.len() as u32).to_be_bytes());
-        body.extend(table);
-    }
-    directory.extend(body);
-    directory
-}
-
-/// A script in which one unit is one pixel, on a screen of 200 by 100.
-fn script(style: &str, events: &[&str]) -> Script {
-    let mut text = format!(
-        "[Script Info]\nPlayResX: 200\nPlayResY: 100\nScaledBorderAndShadow: yes\n[V4+ Styles]\n\
-         Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Bold, \
-         BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV\n\
-         Style: Default,Blocks,10,&H00FFFFFF,&H000000FF,&H0000FF00,0,{style}\n[Events]\n"
-    );
-    for event in events {
-        text += &format!("Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,,{event}\n");
-    }
-    Script::parse(text.as_bytes())
-}
-
-const PLAIN: &str = "1,0,0,7,10,10,10";
-
-fn renderer() -> Renderer {
-    let mut renderer = Renderer::new(200, 100);
-    assert_eq!(renderer.add_font(&font("Blocks")), 1);
-    renderer
-}
-
-fn render(style: &str, events: &[&str]) -> Frame {
-    renderer().render(&script(style, events), 5000)
-}
-
-fn pixel(frame: &Frame, x: u32, y: u32) -> [u8; 4] {
-    let start = (y * frame.width + x) as usize * 4;
-    frame.pixels[start..start + 4].try_into().unwrap()
-}
-
-/// The left, top, right and bottom edge of everything of one colour.
-fn bounds(frame: &Frame, color: [u8; 4]) -> Option<[u32; 4]> {
-    let all = (0..frame.height).flat_map(|y| (0..frame.width).map(move |x| (x, y)));
-    all.filter(|(x, y)| pixel(frame, *x, *y) == color)
-        .fold(None, |bounds, (x, y)| {
-            let [x0, y0, x1, y1] = bounds.unwrap_or([x, y, x, y]);
-            Some([x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1)])
-        })
-}
-
-const WHITE: [u8; 4] = [255; 4];
-const RED: [u8; 4] = [255, 0, 0, 255];
-const GREEN: [u8; 4] = [0, 255, 0, 255];
+use ass_tracer::{Frame, Renderer, Script};
+use common::*;
 
 #[test]
 fn a_letter_is_where_it_should_be() {
@@ -149,6 +46,15 @@ fn see_through_letters_do_not_show_the_outline() {
 fn boxes() {
     let frame = render("3,2,0,7,10,10,10", &["ab"]);
     assert_eq!(bounds(&frame, RED), Some([8, 8, 32, 22]));
+}
+
+#[test]
+fn one_box_for_everything() {
+    // It is as large as the text, and larger by the shadow.
+    let frame = render("4,1,3,7,10,10,10", &[r"ab\Nc"]);
+    assert_eq!(bounds(&frame, GREEN), Some([6, 6, 34, 34]));
+    assert_eq!(bounds(&frame, RED), Some([10, 10, 30, 29]));
+    assert_eq!(pixel(&frame, 33, 33), GREEN);
 }
 
 #[test]
@@ -230,16 +136,6 @@ fn missing_fonts() {
         bounds(&renderer().render(&script, 0), WHITE),
         Some([11, 11, 19, 18])
     );
-}
-
-/// Damages the font and the text. Nothing may panic or hang.
-/// The bounds of everything that is not empty.
-fn ink(frame: &Frame) -> [u32; 4] {
-    let mut all = frame.clone();
-    for pixel in all.pixels.as_chunks_mut::<4>().0 {
-        *pixel = [if pixel[3] > 100 { 255 } else { 0 }; 4];
-    }
-    bounds(&all, WHITE).unwrap()
 }
 
 #[test]
@@ -425,168 +321,7 @@ fn renderers_can_move_to_other_threads() {
     check::<Renderer>();
 }
 
-const MOVING: [&str; 6] = [
-    r"{\pos(20,20)}a",
-    r"{\pos(20,40)\kf500}ab{\t(4000,8000,\blur3)}cd",
-    r"{\fad(2000,0)\bord2\shad3}e",
-    r"{\move(10,60,150,60,6000,7000)\clip(m 0 0 l 90 0 0 90)}f",
-    r"{\pos(100,50)\t(3000,3500,\1c&HFF&\frz30)}g",
-    "h",
-];
-
-/// A picture from a renderer that knows nothing about earlier moments.
-fn fresh(script: &Script, time: i64) -> Frame {
-    let mut renderer = renderer();
-    renderer.set_threads(1);
-    renderer.render(script, time)
-}
-
-#[test]
-fn unchanged_pictures() {
-    let script = script("1,1,1,2,10,10,10", &MOVING);
-    let mut renderer = renderer();
-    renderer.set_threads(4);
-    let mut last = None;
-    for time in (0..10_500).step_by(125) {
-        let fresh = fresh(&script, time);
-        match renderer.render_if_changed(&script, time) {
-            Some(frame) => {
-                assert!(frame == fresh, "{time}");
-                last = Some(frame);
-            }
-            None => assert!(last.as_ref() == Some(&fresh), "{time}"),
-        }
-    }
-    // Nothing is left to change after the end.
-    assert!(renderer.render_if_changed(&script, 20_000).is_none());
-    let empty = renderer.render(&script, 20_000);
-    assert!(empty.pixels.iter().all(|v| *v == 0));
-    // During the last two seconds, everything stands still.
-    assert!(renderer.render_if_changed(&script, 8000).is_some());
-    assert!(renderer.render_if_changed(&script, 9999).is_none());
-    // A new font can change everything.
-    renderer.add_font(&font("Other"));
-    assert!(renderer.render_if_changed(&script, 9999).is_none());
-    renderer.set_video_size(100, 100);
-    assert!(renderer.render_if_changed(&script, 9999).is_some());
-}
-
-#[test]
-fn one_picture_for_everything() {
-    let script = script("1,1,1,2,10,10,10", &MOVING);
-    let mut renderer = renderer();
-    assert!(renderer.picture().pixels.is_empty());
-    let whole = Rect {
-        x: 0,
-        y: 0,
-        width: 200,
-        height: 100,
-    };
-    assert_eq!(renderer.update(&script, 0), Some(whole));
-    let mut last = renderer.picture().clone();
-    for time in (0..10_500).step_by(125).chain([3000, 500, 20_000]) {
-        let area = renderer.update(&script, time).unwrap_or_default();
-        let picture = renderer.picture();
-        assert!(*picture == fresh(&script, time), "{time}");
-        // Everything outside of the rectangle is as before.
-        let rows = |frame: &Frame| -> Vec<Vec<u8>> {
-            let row = |row: &[u8]| {
-                let mut row = row.to_vec();
-                row[4 * area.x as usize..][..4 * area.width as usize].fill(0);
-                row
-            };
-            let rows = frame.pixels.chunks(800).enumerate();
-            rows.map(|(y, pixels)| {
-                let is_inside = (area.y..area.y + area.height).contains(&(y as u32));
-                if is_inside {
-                    row(pixels)
-                } else {
-                    pixels.to_vec()
-                }
-            })
-            .collect()
-        };
-        assert!(rows(picture) == rows(&last), "{time}");
-        last = picture.clone();
-    }
-    assert_eq!(renderer.update(&script, 20_000), None);
-    // Others may draw in between.
-    renderer.render(&script, 20_000);
-    assert_eq!(renderer.update(&script, 20_000), None);
-    renderer.render(&script, 500);
-    assert_eq!(renderer.update(&script, 500), Some(whole));
-    assert!(*renderer.picture() == fresh(&script, 500));
-}
-
-#[test]
-fn threads_change_nothing() {
-    let line = "abcdefghijklmnopqrstuvwxyz".repeat(2);
-    let events: Vec<String> = (0..30)
-        .map(|i| {
-            let (y, size) = (20 * i, 10 + i);
-            format!(
-                r"{{\pos(0,{y})\t(\fs{size}\frz{i})\bord2\blur{}\alpha&H40&}}{line}",
-                i % 4
-            )
-        })
-        .collect();
-    let events: Vec<&str> = events.iter().map(String::as_str).collect();
-    let script = script("1,1,1,2,10,10,10", &events);
-    let mut renderers = [1, 4].map(|threads| {
-        let mut renderer = Renderer::new(1200, 600);
-        renderer.add_font(&font("Blocks"));
-        renderer.set_threads(threads);
-        renderer
-    });
-    for time in [0, 5000, 9999] {
-        let [one, many] = &mut renderers;
-        assert!(one.render(&script, time) == many.render(&script, time));
-        assert_eq!(one.update(&script, time), many.update(&script, time));
-        assert!(one.picture() == many.picture());
-    }
-}
-
-#[test]
-fn painting_layers() {
-    let script = script("1,1,1,2,10,10,10", &MOVING);
-    let mut renderer = renderer();
-    for time in (0..10_500).step_by(500) {
-        let mut frame = Frame {
-            width: 200,
-            height: 100,
-            pixels: vec![0; 80_000],
-        };
-        for layer in renderer.layers(&script, time) {
-            let Rect {
-                x,
-                y,
-                width,
-                height,
-            } = layer.area;
-            for (row, column) in (0..height).flat_map(|y| (0..width).map(move |x| (y, x))) {
-                let at = (layer.mask_y + row) * layer.mask.width() + layer.mask_x + column;
-                let divide = |v: u32| (v + 127) / 255;
-                let covered = u32::from(layer.mask.data()[at as usize]);
-                let alpha = divide(covered * u32::from(layer.opacity));
-                let Rgb { r, g, b } = layer.color;
-                let start = ((y + row) * 200 + x + column) as usize * 4;
-                let pixel = &mut frame.pixels[start..start + 4];
-                for (v, color) in pixel.iter_mut().zip([r, g, b, 255]) {
-                    *v = divide(u32::from(color) * alpha + u32::from(*v) * (255 - alpha)) as u8;
-                }
-            }
-        }
-        assert!(frame == fresh(&script, time), "{time}");
-    }
-    // What only moves or fades keeps its mask.
-    let ids = |renderer: &mut Renderer, time: i64| -> Vec<u64> {
-        let layers = renderer.layers(&script, time);
-        layers.iter().map(|layer| layer.mask.id()).collect()
-    };
-    let first = ids(&mut renderer, 1000);
-    assert_eq!(ids(&mut renderer, 1500), first);
-}
-
+/// Damages the font and the text. Nothing may panic or hang.
 #[test]
 fn damaged_input() {
     let mut state = 0x2545_f491_4f6c_dd1d_u64;
