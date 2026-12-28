@@ -35,6 +35,14 @@ pub(crate) struct Options {
     /// Whether to form ligatures that are only there for their looks.
     pub(crate) ligatures: bool,
     pub(crate) kerning: bool,
+    /// Whether this is vertical text, in which most letters lie on their side.
+    pub(crate) vertical: bool,
+}
+
+/// Whether a character lies on its side in vertical text. Those that are
+/// common in Europe do not.
+pub(crate) fn lies_down(c: char) -> bool {
+    c >= '\u{2f1}'
 }
 
 /// A glyph and where it goes. Measures are in font units, with y upwards.
@@ -249,7 +257,7 @@ impl Options {
 
     /// The features that come after all others. Fonts not only place glyphs
     /// with those that are meant for that, but some also choose them.
-    fn last_features(self, engine: Engine) -> [Features<'static>; 3] {
+    fn last_features(self, engine: Engine) -> [Features<'static>; 4] {
         let ligatures: &[&[u8; 4]] = match engine {
             // In this script, all of these are required.
             Engine::Khmer => &[b"clig"],
@@ -263,9 +271,15 @@ impl Options {
             &[b"abvm", b"blwm", b"curs", b"dist"]
         };
         let flags = if engine == Engine::Arabic { JOINER } else { 0 };
+        let vertical: &[&[u8; 4]] = if self.vertical {
+            &[b"vert", b"vkna"]
+        } else {
+            &[]
+        };
         [
             (flags, ligatures),
             (0, places),
+            (0, vertical),
             (JOINER | NON_JOINER, &[b"mark", b"mkmk"]),
         ]
     }
@@ -419,7 +433,12 @@ impl Font {
         rules: Option<(&mut Layout, &[Feature])>,
     ) {
         for glyph in &buffer.glyphs {
-            let advance = glyph.space.unwrap_or_else(|| self.advance(glyph.id));
+            let lies_down = options.vertical && lies_down(glyph.c) && !glyph.is_replaced;
+            let advance = match glyph.space {
+                Some(space) => space,
+                None if lies_down => self.rounded(self.height(glyph.id)),
+                None => self.advance(glyph.id),
+            };
             buffer.positions.push(Position::new(advance));
         }
         // Without rules, marks hang over the letter before them.

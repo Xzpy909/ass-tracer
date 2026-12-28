@@ -720,7 +720,7 @@ impl Builder<'_> {
     ) {
         let letter = &self.arrangement.letters[i];
         let look = state.look;
-        let mut add = |shape: Shape, at: Point, font: Option<usize>, size: Point| {
+        let mut add = |shape: Shape, at: Point, font: Option<Face>, size: Point| {
             let start = Point {
                 x: letter.x + at.x,
                 y: letter.y + at.y,
@@ -789,7 +789,7 @@ impl Builder<'_> {
                 add(
                     Shape::Glyph(id),
                     self.arrangement.offsets[g],
-                    Some(index),
+                    Some((index, glyph.lies_down)),
                     size,
                 );
             }
@@ -800,7 +800,7 @@ impl Builder<'_> {
     /// correction for pixels that are not square.
     fn manner(
         &self,
-        font: Option<usize>,
+        font: Option<Face>,
         size: Point,
         local: Option<Local>,
         look: &Look,
@@ -812,7 +812,8 @@ impl Builder<'_> {
         } else {
             1.0
         };
-        let font = font.map(|index| (index, Arc::clone(self.fonts.get(index))));
+        let lies_down = font.is_some_and(|(_, lies_down)| lies_down);
+        let font = font.map(|(index, _)| (index, Arc::clone(self.fonts.get(index))));
         let (slant, bolder) = font.as_ref().map_or((0.0, 0.0), |(_, font)| {
             (font.slant(look.italic), font.bolder(look.weight) / 2.0)
         });
@@ -823,6 +824,7 @@ impl Builder<'_> {
                 y: size.y,
             },
             slant,
+            lies_down,
             bolder: Point {
                 x: bolder * size.x * aspect,
                 y: bolder * -size.y,
@@ -919,8 +921,11 @@ struct State<'a> {
     left: f64,
 }
 
+/// The number of a font, and whether its letters lie on their side.
+type Face = (usize, bool);
+
 /// A pen by its font, its size, and how it is turned.
-type KnownPen = (Option<usize>, Point, Option<Local>, Arc<Pen>);
+type KnownPen = (Option<Face>, Point, Option<Local>, Arc<Pen>);
 
 impl State<'_> {
     /// Where something is on the screen, seen from the start of the run.

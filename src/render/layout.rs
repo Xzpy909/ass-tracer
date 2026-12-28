@@ -396,9 +396,8 @@ fn character(
             x,
             y: round(-glyph.y * size.y),
         });
-        let width = glyph.id.map_or(0.0, |id| font.width(id));
-        if width > 0.0 {
-            let end = x + round(width * size.x);
+        if glyph.width > 0.0 {
+            let end = x + round(glyph.width * size.x);
             line = Some(line.map_or((x, end), |(a, b)| (a.min(x), b.max(end))));
         }
         letter.own_advance += round(glyph.advance * size.x);

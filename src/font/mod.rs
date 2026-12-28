@@ -24,7 +24,7 @@ use names::Names;
 use reader::{i16_at, slice, u16_at, u32_at};
 pub(crate) use set::{FontSet, Wanted};
 use shape::Lookups;
-pub(crate) use shape::{Options, Placed};
+pub(crate) use shape::{Options, Placed, lies_down};
 use variations::{Changes, Form};
 
 /// The height in pixels at which the original renderer loads fonts. It rounds
@@ -71,7 +71,7 @@ pub(crate) struct Font {
     /// Which form of a variable font it is. Other fonts have nothing here.
     place: Vec<f64>,
     /// How much the changes of numbers count there, for each [`Store`].
-    shares: [OnceLock<Vec<f64>>; 3],
+    shares: [OnceLock<Vec<f64>>; 4],
     names: Names,
     weight: u16,
     is_bold: bool,
@@ -80,6 +80,9 @@ pub(crate) struct Font {
     /// Height above and below the baseline, both normally positive.
     pub(crate) ascent: f64,
     pub(crate) descent: f64,
+    /// The usual height of a glyph in vertical text, and where its lowest
+    /// point is.
+    vertical: (f64, f64),
     /// Middle and thickness of the line, if the font has one.
     pub(crate) underline: Option<(f64, f64)>,
     pub(crate) strike_out: Option<(f64, f64)>,
@@ -146,6 +149,7 @@ impl Font {
             units_per_em: 1000.0,
             ascent: 0.0,
             descent: 0.0,
+            vertical: (0.0, 0.0),
             underline: None,
             strike_out: None,
             glyph_count: 0,
@@ -221,6 +225,7 @@ impl Font {
         let mut weight = 0;
         let mut strike_out = None;
         let sum = |(a, b): (i16, i16)| i32::from(a) + i32::from(b);
+        let mut vertical = (f64::from(sum(heights)), 0.0);
         if let Some(os2) = self.table(b"OS/2") {
             // Some old fonts count from 1 to 9.
             weight = match u16_at(os2, 4).unwrap_or(0) {
@@ -238,6 +243,9 @@ impl Font {
             // Subtitle sizes are based on the measures that Windows uses.
             let windows = measure(os2, 74, b"hcla").zip(measure(os2, 76, b"hcld"));
             let typographic = both(measure(os2, 68, b"hasc"), measure(os2, 70, b"hdsc"));
+            if let Some(typographic) = typographic {
+                vertical = (f64::from(sum(typographic)), -f64::from(typographic.1));
+            }
             if let Some(windows) = windows.filter(|v| sum(*v) != 0) {
                 heights = windows;
             } else if sum(heights) == 0
@@ -271,6 +279,7 @@ impl Font {
         self.underline = underline;
         self.ascent = f64::from(heights.0);
         self.descent = f64::from(heights.1);
+        self.vertical = vertical;
         Some(())
     }
 
@@ -296,37 +305,67 @@ impl Font {
             return width;
         }
         // The change can be found faster than with the outline.
-        let change = self.changes(Store::Widths).and_then(|changes| {
-            let table = self.table(b"HVAR")?;
-            variations::width_change(table, glyph, changes)
-        });
+        let change = self.size_change(Store::Widths, glyph);
         width + change.unwrap_or_else(|| self.outline(glyph).wider).round()
+    }
+
+    /// How high a glyph is in vertical text.
+    pub(crate) fn height(&self, glyph: u16) -> f64 {
+        let find = || {
+            let count = usize::from(u16_at(self.table(b"vhea")?, 34)?);
+            let index = usize::from(glyph).min(count.checked_sub(1)?);
+            let height = f64::from(u16_at(self.table(b"vmtx")?, 4 * index)?);
+            if self.place.is_empty() {
+                return Some(height);
+            }
+            let change = self.size_change(Store::Heights, glyph);
+            Some(height + change.unwrap_or(0.0).round())
+        };
+        find().unwrap_or(self.vertical.0)
+    }
+
+    /// Lays down a point of a glyph. In vertical text, all letters lie on
+    /// their left side, so that they are upright after the text was turned.
+    pub(crate) fn laid_down(&self, glyph: u16, p: Point) -> Point {
+        let (_, lowest) = self.vertical;
+        Point {
+            x: self.height(glyph) + lowest - p.y,
+            y: p.x + lowest,
+        }
+    }
+
+    /// By how much the width or height of a glyph changes.
+    fn size_change(&self, store: Store, glyph: u16) -> Option<f64> {
+        let changes = self.changes(store)?;
+        variations::width_change(self.table(store.table())?, glyph, changes)
     }
 
     /// How numbers change in this form of a variable font.
     fn changes(&self, store: Store) -> Option<Changes<'_>> {
+        let table = self.table(store.table())?;
         let table = match store {
-            Store::Widths => {
-                let table = self.table(b"HVAR")?;
-                table.get(u32_at(table, 4)? as usize..)?
-            }
+            Store::Widths | Store::Heights => table.get(u32_at(table, 4)? as usize..)?,
             Store::Places => {
-                let table = self.table(b"GDEF")?;
                 let has_changes = u32_at(table, 0)? >= 0x0001_0003;
                 let offset = u32_at(table, 14).filter(|_| has_changes)?;
                 table.get(offset as usize..).filter(|_| offset != 0)?
             }
-            Store::Shapes => self.cff.as_ref()?.changes(self.table(b"CFF2")?)?,
+            Store::Shapes => self.cff.as_ref()?.changes(table)?,
         };
         let shares = || variations::shares(table, &self.place).unwrap_or_default();
         let shares = self.shares[store as usize].get_or_init(shares);
         Some(Changes::new(table, shares))
     }
 
+    /// Rounds the distance between two glyphs.
+    fn rounded(&self, advance: f64) -> f64 {
+        let pixels = LOADED_HEIGHT / (self.ascent + self.descent);
+        (advance * pixels).round() / pixels
+    }
+
     /// How far the next glyph is from this one.
     pub(crate) fn advance(&self, glyph: u16) -> f64 {
-        let pixels = LOADED_HEIGHT / (self.ascent + self.descent);
-        (self.width(glyph) * pixels).round() / pixels
+        self.rounded(self.width(glyph))
     }
 
     /// Whether the outlines are of the kind that comes from PostScript.
@@ -397,9 +436,21 @@ impl Font {
 #[derive(Clone, Copy)]
 enum Store {
     Widths,
+    Heights,
     /// Where glyphs go.
     Places,
     Shapes,
+}
+
+impl Store {
+    fn table(self) -> &'static [u8; 4] {
+        match self {
+            Self::Widths => b"HVAR",
+            Self::Heights => b"VVAR",
+            Self::Places => b"GDEF",
+            Self::Shapes => b"CFF2",
+        }
+    }
 }
 
 /// Finds an entry of a table that is in order. The function says how an entry

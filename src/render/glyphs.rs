@@ -39,6 +39,8 @@ pub(super) struct Manner {
     pub(super) scale: Point,
     /// The slope of the letters if an upright font has to look italic.
     pub(super) slant: f64,
+    /// Whether they lie on their side, for vertical text.
+    pub(super) lies_down: bool,
     /// By how much letters grow to every side to look bolder.
     pub(super) bolder: Point,
     pub(super) border: Point,
@@ -112,7 +114,8 @@ impl Manner {
     pub(super) fn key(&self) -> Vec<u64> {
         let font = self.font.as_ref().map_or(0, |(number, _)| number + 1);
         let mut key = Vec::with_capacity(18);
-        key.push((font as u64) << 1 | u64::from(self.slant != 0.0));
+        let kind = u64::from(self.lies_down) << 1 | u64::from(self.slant != 0.0);
+        key.push((font as u64) << 2 | kind);
         for p in [self.scale, self.bolder, self.border] {
             key.extend(bits([p.x, p.y]));
         }
@@ -122,19 +125,32 @@ impl Manner {
         key
     }
 
+    /// How far a letter moves when it gets bolder, so that it still starts at
+    /// the same place.
+    fn shift(&self) -> Point {
+        let Point { x, y } = self.bolder;
+        Point {
+            x: if self.lies_down { -x } else { x },
+            y: -y,
+        }
+    }
+
     /// Brings a point to where the letter is upright, in pixels.
     fn upright(&self, p: Point) -> Point {
+        // Letters that lie on their side are slanted before that.
+        let slant = if self.lies_down { 0.0 } else { self.slant };
+        let shift = self.shift();
         Point {
-            x: (p.x + p.y * self.slant) * self.scale.x + self.bolder.x,
-            y: p.y * self.scale.y - self.bolder.y,
+            x: (p.x + p.y * slant) * self.scale.x + shift.x,
+            y: p.y * self.scale.y + shift.y,
         }
     }
 
     /// The corners of the upright letter after growing it.
     fn corners(&self, bounds: Bounds, by: Point) -> [Point; 4] {
-        let (a, b) = (self.scale, self.bolder);
+        let (a, b) = (self.scale, self.shift());
         let xs = [bounds.min.x, bounds.max.x].map(|x| x * a.x + b.x);
-        let ys = [bounds.min.y, bounds.max.y].map(|y| y * a.y - b.y);
+        let ys = [bounds.min.y, bounds.max.y].map(|y| y * a.y + b.y);
         let (x0, x1) = (xs[0].min(xs[1]) - by.x, xs[0].max(xs[1]) + by.x);
         let (y0, y1) = (ys[0].min(ys[1]) - by.y, ys[0].max(ys[1]) + by.y);
         [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| Point { x, y })
@@ -185,9 +201,21 @@ impl Pen {
         match shape {
             Shape::Drawing(drawing) => action(&drawing.path, Some(drawing.bounds)),
             Shape::Glyph(id) => {
-                let font = self.manner.font.as_ref();
-                let outline = font.map_or_else(Arc::<Outline>::default, |f| f.1.outline(*id));
-                action(&outline.path, outline.bounds(self.manner.slant != 0.0))
+                let slant = self.manner.slant;
+                let font = self.manner.font.as_ref().map(|(_, font)| font);
+                let outline = font.map_or_else(Arc::<Outline>::default, |f| f.outline(*id));
+                let Some(font) = font.filter(|_| self.manner.lies_down) else {
+                    return action(&outline.path, outline.bounds(slant != 0.0));
+                };
+                let place = |p: Point| {
+                    let x = p.x + p.y * slant;
+                    font.laid_down(*id, Point { x, y: p.y })
+                };
+                let segments = outline.path.segments.iter();
+                let path = Path {
+                    segments: segments.map(|segment| segment.map(place)).collect(),
+                };
+                action(&path, path.bounds())
             }
         }
     }

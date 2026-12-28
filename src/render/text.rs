@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use super::direction::{Direction, scripts};
 use super::event::{Format, Look, Program, Symbol};
-use crate::font::{Font, FontSet, Options, Placed, Wanted};
+use crate::font::{Font, FontSet, Options, Placed, Wanted, lies_down};
 use crate::unicode;
 
 /// The text of an event as glyphs. All measures are in font units, so sizes
@@ -44,25 +44,42 @@ pub(super) struct Extent {
 pub(super) struct Glyph {
     /// Empty space has no glyph.
     pub(super) id: Option<u16>,
+    pub(super) width: f64,
     pub(super) advance: f64,
     /// How far it is drawn from where it would normally be, with y upwards.
     pub(super) x: f64,
     pub(super) y: f64,
     pub(super) is_visible: bool,
+    /// Whether it lies on its side.
+    pub(super) lies_down: bool,
 }
 
 impl Extent {
-    fn new(font: &Font, glyph: u16, look: &Look) -> Self {
-        let is_slanted = font.slant(look.italic) != 0.0;
+    fn new(font: &Font, glyph: u16, look: &Look, lies_down: bool) -> Self {
+        let is_slanted = font.slant(look.italic) != 0.0 && !lies_down;
+        let bolder = font.bolder(look.weight);
         let bounds = font.outline(glyph).bounds(is_slanted);
         let (left, right) = bounds.map_or((0.0, 0.0), |bounds| {
-            (bounds.min.x, bounds.max.x + font.bolder(look.weight))
+            if lies_down {
+                let [top, bottom] = [bounds.max, bounds.min].map(|p| font.laid_down(glyph, p));
+                (top.x - bolder, bottom.x)
+            } else {
+                (bounds.min.x, bounds.max.x + bolder)
+            }
         });
         Self {
-            width: font.width(glyph),
+            width: width(font, glyph, lies_down),
             left,
             right,
         }
+    }
+}
+
+fn width(font: &Font, glyph: u16, lies_down: bool) -> f64 {
+    if lies_down {
+        font.height(glyph)
+    } else {
+        font.width(glyph)
     }
 }
 
@@ -177,13 +194,19 @@ impl Shaped {
             let Some(font) = letters[i].font.filter(|_| text[i] != '\n') else {
                 continue;
             };
+            let Some((format, _)) = formats.peek() else {
+                continue;
+            };
+            let look = &format.look;
             let right_to_left = direction.is_right_to_left(i);
             let options = Options {
                 right_to_left,
                 script: scripts[i],
                 ligatures: !spaced[i],
                 kerning,
+                vertical: fonts.is_vertical(look.family),
             };
+            let lies_down = |c: char| options.vertical && lies_down(c);
             // Letters connect to what looks different only in whole texts.
             // Without that, the characters that control this can still be
             // next to them.
@@ -205,14 +228,17 @@ impl Shaped {
                     continue;
                 };
                 let first = self.glyphs.len();
+                let lies_down = lies_down(text[range.start + group[0].cluster]);
                 let add = |placed: &Placed| {
                     let id = placed.glyph;
                     self.glyphs.push(Glyph {
                         id,
+                        width: id.map_or(0.0, |id| width(font, id, lies_down)),
                         advance: placed.advance,
                         x: placed.x,
                         y: placed.y,
                         is_visible: id.is_some_and(|id| font.outline(id).bounds(false).is_some()),
+                        lies_down,
                     });
                 };
                 // Inside of a character, everything goes from left to right.
@@ -223,9 +249,6 @@ impl Shaped {
                 }
                 letter.glyphs = first..self.glyphs.len();
             }
-            let Some((format, _)) = formats.peek() else {
-                continue;
-            };
             for (letter, c) in letters[range.clone()].iter_mut().zip(&text[range]) {
                 let glyph = if letter.glyphs.is_empty() {
                     font.glyph(*c)
@@ -233,7 +256,7 @@ impl Shaped {
                     self.glyphs[letter.glyphs.start].id
                 };
                 if let Some(glyph) = glyph {
-                    letter.extent = Extent::new(font, glyph, &format.look);
+                    letter.extent = Extent::new(font, glyph, look, lies_down(*c));
                 }
             }
         }

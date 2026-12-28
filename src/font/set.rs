@@ -10,8 +10,10 @@ pub(crate) struct FontSet {
     fonts: Vec<Arc<Font>>,
     /// The family to use when the wanted one is missing, in lowercase.
     default: String,
-    /// The names that were asked for, in lowercase, and their numbers.
-    families: Vec<String>,
+    /// The names that were asked for, in lowercase, and whether text in them
+    /// is vertical.
+    families: Vec<(String, bool)>,
+    /// The numbers of those.
     numbers: HashMap<String, usize>,
     /// The order in which to try the fonts, for each kind that was wanted.
     orders: HashMap<Wanted, Arc<[usize]>>,
@@ -51,10 +53,17 @@ impl FontSet {
             return *number;
         }
         let number = self.families.len();
-        let lowercase = name.strip_prefix('@').unwrap_or(name).to_lowercase();
-        self.families.push(lowercase);
+        let family = name.strip_prefix('@');
+        let lowercase = family.unwrap_or(name).to_lowercase();
+        self.families.push((lowercase, family.is_some()));
         self.numbers.insert(name.to_owned(), number);
         number
+    }
+
+    /// Whether text in a family is vertical. In scripts, its name starts with
+    /// an at sign then.
+    pub(crate) fn is_vertical(&self, family: usize) -> bool {
+        self.families[family].1
     }
 
     /// The order in which to try the fonts: those of the family by how well
@@ -64,7 +73,7 @@ impl FontSet {
     /// If none has a character, the first one is taken without it.
     pub(crate) fn order(&mut self, wanted: Wanted) -> Arc<[usize]> {
         let order = self.orders.entry(wanted).or_insert_with(|| {
-            let name = &self.families[wanted.family];
+            let (name, _) = &self.families[wanted.family];
             let mut order: Vec<usize> = (0..self.fonts.len()).collect();
             order.sort_by_cached_key(|i| {
                 let font = &self.fonts[*i];
