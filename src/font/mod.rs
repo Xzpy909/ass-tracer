@@ -44,6 +44,9 @@ const WEIGHT_TOLERANCE: u16 = 150;
 /// How many outlines are kept together.
 const CHUNK: usize = 64;
 
+/// About how many typefaces a file can have, with all forms of variable fonts.
+const MAX_FONTS: usize = 1024;
+
 /// The shape of a glyph in font units, with y upwards.
 #[derive(Debug, Default)]
 pub(crate) struct Outline {
@@ -115,16 +118,21 @@ impl Font {
         }
         let mut fonts = Vec::new();
         for start in starts {
-            let Some(font) = Self::parse(&data, start) else {
+            let Some(mut font) = Self::parse(&data, start) else {
                 continue;
             };
+            let names = Names::read(font.table(b"name").unwrap_or_default());
             let Some(fvar) = font.table(b"fvar") else {
+                font.names = names;
                 fonts.push(font);
                 continue;
             };
             let forms = variations::forms(fvar, font.table(b"avar").unwrap_or_default());
-            let form = |form: &Form| Self::parse(&data, start)?.into_form(form);
+            let form = |form: &Form| Self::parse(&data, start)?.into_form(form, names.clone());
             fonts.extend(forms.iter().filter_map(form));
+            if fonts.len() >= MAX_FONTS {
+                break;
+            }
         }
         fonts
     }
@@ -167,7 +175,6 @@ impl Font {
             lookups: Default::default(),
         };
         font.read_measures()?;
-        font.names = font.table(b"name").map(Names::read).unwrap_or_default();
         let charset = font.table(b"OS/2").and_then(|os2| slice(os2, 62, 1));
         let charset = charset.map_or(0, |bytes| bytes[0]);
         font.cmap = font
@@ -180,8 +187,8 @@ impl Font {
         Some(font)
     }
 
-    /// Turns a variable font into one of its forms.
-    fn into_form(mut self, form: &Form) -> Option<Self> {
+    /// Turns a variable font with these names into one of its forms.
+    fn into_form(mut self, form: &Form, mut names: Names) -> Option<Self> {
         let is_usual = form.place.iter().all(|place| *place == 0.0);
         if !is_usual {
             self.place.clone_from(&form.place);
@@ -192,7 +199,6 @@ impl Font {
             }
             self.is_italic = form.is_italic.unwrap_or(self.is_italic);
         }
-        let mut names = std::mem::take(&mut self.names);
         if let Some(table) = self.table(b"name") {
             names.add_form(table, form.style, form.postscript, is_usual);
         }
@@ -502,21 +508,44 @@ mod tests {
         table
     }
 
-    #[test]
-    fn collections_have_several_fonts() {
-        // The same font twice. Its offsets count from the start of the file.
-        let mut font = Sample::new("a").data();
+    /// A collection that has the same font several times.
+    fn collection(mut font: Vec<u8>, count: u32) -> Vec<u8> {
+        // Offsets count from the start of the file.
+        let start = 12 + 4 * count;
         for i in 0..usize::from(u16_at(&font, 4).unwrap()) {
             let at = 12 + 16 * i + 8;
-            let offset = u32_at(&font, at).unwrap() + 20;
+            let offset = u32_at(&font, at).unwrap() + start;
             font[at..at + 4].copy_from_slice(&offset.to_be_bytes());
         }
-        let head = [b"ttcf", &words(&[1, 0, 0, 2, 0, 20, 0, 20])[..]].concat();
-        let fonts = Font::load(&[head, font].concat());
+        let mut file = b"ttcf\0\x01\0\0".to_vec();
+        file.extend(count.to_be_bytes());
+        file.extend(start.to_be_bytes().repeat(count as usize));
+        file.extend(font);
+        file
+    }
+
+    #[test]
+    fn collections_have_several_fonts() {
+        let fonts = Font::load(&collection(Sample::new("a").data(), 2));
         assert_eq!(fonts.len(), 2);
         assert!(fonts.iter().all(|font| font.glyph('a') == Some(1)));
         assert!(Font::load(b"ttcf").is_empty());
         assert!(Font::load(b"wOF2 and nothing else").is_empty());
+    }
+
+    #[test]
+    fn collections_that_are_too_large() {
+        let mut fvar = words(&[1, 0, 16, 2, 1, 20, 100, 8]);
+        fvar.extend(b"wght");
+        fvar.extend(words(&[400, 0, 400, 0, 900, 0, 0, 0]));
+        for i in 0..100 {
+            fvar.extend(words(&[256, 0, 401 + i, 0]));
+        }
+        let font = Sample::new("a").with(b"fvar", fvar).data();
+        let count = |copies: u32| Font::load(&collection(font.clone(), copies)).len();
+        // The form that the outlines have is there as well.
+        assert_eq!(count(2), 202);
+        assert_eq!(count(200), 1111);
     }
 
     #[test]

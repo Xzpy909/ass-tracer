@@ -2,12 +2,16 @@
 
 use super::reader::{slice, u16_at};
 
-/// Limits for broken or hostile fonts.
-const MAX_NAMES: u16 = 4096;
-const MAX_LENGTH: usize = 1024;
+/// Limits for broken or hostile fonts. Windows only uses names of up to 63
+/// characters.
+const MAX_RECORDS: u16 = 4096;
+const MAX_LENGTH: usize = 256;
+/// How many names are read, and how many different ones of a kind are kept.
+const MAX_READ: usize = 300;
+const MAX_KEPT: usize = 100;
 
 /// The names of a font in lowercase.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Names {
     /// The family, and the font itself, as Windows knows them.
     families: Vec<String>,
@@ -33,16 +37,15 @@ pub(super) enum Called {
 impl Names {
     pub(super) fn read(table: &[u8]) -> Self {
         let mut names = Self::default();
-        for (platform, id, name) in all(table) {
+        for (platform, id, name) in all(table, |id| matches!(id, 1 | 4 | 6 | 16)) {
             let list = match (platform, id) {
                 (3, 1) => &mut names.families,
                 (3, 4) => &mut names.full,
                 (_, 6) => &mut names.postscript,
                 (_, 1 | 16) => &mut names.other_families,
-                (_, 4) => &mut names.others,
-                _ => continue,
+                _ => &mut names.others,
             };
-            add(list, name());
+            add(list, &name);
         }
         if names.families.is_empty() {
             names.families = std::mem::take(&mut names.other_families);
@@ -65,17 +68,21 @@ impl Names {
             self.postscript.clear();
             self.others.clear();
         }
-        for (_, id, name) in all(table) {
+        let mut styles = Vec::new();
+        let new = all(table, |id| [style, postscript].contains(&Some(id)));
+        for (_, id, name) in new.take(MAX_KEPT) {
             if Some(id) == style {
-                let Some(style) = name() else {
-                    continue;
-                };
-                for family in &self.families {
-                    add(&mut self.full, Some(format!("{family} {style}")));
-                }
-            } else if Some(id) == postscript {
-                add(&mut self.postscript, name());
+                add(&mut styles, &name);
+            } else {
+                add(&mut self.postscript, &name);
             }
+        }
+        let full = self.families.iter().flat_map(|family| {
+            let full = move |style| format!("{family} {style}");
+            styles.iter().map(full)
+        });
+        for name in full.take(MAX_KEPT) {
+            add(&mut self.full, &name);
         }
     }
 
@@ -100,29 +107,29 @@ impl Names {
     }
 }
 
-/// Adds a name to a list if it is not there yet.
-fn add(names: &mut Vec<String>, name: Option<String>) {
-    if let Some(name) = name
-        && !names.contains(&name)
-    {
+/// Adds a name to a list in lowercase if it is not there yet.
+fn add(names: &mut Vec<String>, name: &str) {
+    let name = name.to_lowercase();
+    if names.len() < MAX_KEPT && !names.contains(&name) {
         names.push(name);
     }
 }
 
-/// Goes through all names in a table: the platform, what kind of name it is,
-/// and a function that reads it.
-fn all(table: &[u8]) -> impl Iterator<Item = (u16, u16, impl Fn() -> Option<String>)> {
-    let count = u16_at(table, 2).unwrap_or(0).min(MAX_NAMES);
+/// Goes through the names of the wanted kinds in a table: the platform, the
+/// number of the kind, and the name.
+fn all(table: &[u8], is_wanted: impl Fn(u16) -> bool) -> impl Iterator<Item = (u16, u16, String)> {
+    let count = u16_at(table, 2).unwrap_or(0).min(MAX_RECORDS);
     let storage = usize::from(u16_at(table, 4).unwrap_or(0));
-    (0..usize::from(count)).map_while(move |i| {
-        let record = slice(table, 6 + 12 * i, 12)?;
-        let field = |i: usize| u16_at(record, 2 * i).unwrap_or(0);
-        let platform = field(0);
-        let length = usize::from(field(4)).min(MAX_LENGTH);
-        let start = storage + usize::from(field(5));
-        let name = move || Some(decode(slice(table, start, length)?, platform)?.to_lowercase());
-        Some((platform, field(3), name))
-    })
+    let records = (0..usize::from(count)).map_while(move |i| slice(table, 6 + 12 * i, 12));
+    let records = records.map(|record| [0, 6, 8, 10].map(|i| u16_at(record, i).unwrap_or(0)));
+    let wanted = records.filter(move |[_, id, ..]| is_wanted(*id));
+    wanted
+        .take(MAX_READ)
+        .filter_map(move |[platform, id, length, offset]| {
+            let length = usize::from(length).min(MAX_LENGTH);
+            let bytes = slice(table, storage + usize::from(offset), length)?;
+            Some((platform, id, decode(bytes, platform)?))
+        })
 }
 
 fn decode(bytes: &[u8], platform: u16) -> Option<String> {
@@ -170,6 +177,18 @@ mod tests {
         let names = Names::read(&names(&[(1, 1, "Calypso"), (1, 1, "Calypsö")]));
         assert_eq!(names.families, ["calypso"]);
         assert_eq!(names.meaning("calypso", false), Called::Family);
+    }
+
+    #[test]
+    fn too_many_names() {
+        let many: Vec<String> = (0..2000).map(|i| format!("Moonforge {i}")).collect();
+        let many: Vec<_> = many.iter().map(|name| (3, 1, name.as_str())).collect();
+        let table = names(&many);
+        let mut names = Names::read(&table);
+        assert_eq!(names.families.len(), MAX_KEPT);
+        // Each of these styles could belong to each of the families.
+        names.add_form(&table, Some(1), None, false);
+        assert_eq!(names.full.len(), MAX_KEPT);
     }
 
     #[test]
