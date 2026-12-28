@@ -112,4 +112,4 @@ What does not work:
 
 ## License
 
-[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), whichever you prefer. The tables in `src/unicode/tables.rs` are made from data of the Unicode Character Database, which is under the [Unicode license](LICENSE-UNICODE). [NOTICE](NOTICE) lists what comes from other projects.
+[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), whichever you prefer. The tables in `src/unicode/tables.rs` are made from data of the Unicode Character Database, which is under the [Unicode license](LICENSE-UNICODE). What comes from HarfBuzz is under [its license](LICENSE-HARFBUZZ), and data by Microsoft that came with it is under [the MIT license](LICENSE-MICROSOFT). [NOTICE](NOTICE) says which parts these are.
