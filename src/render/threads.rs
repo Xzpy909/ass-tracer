@@ -4,7 +4,7 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 
 /// Starting a thread is only worth it for this many nanoseconds of work.
-const ENOUGH: usize = 200_000;
+const ENOUGH: usize = 80_000;
 
 /// How many threads to use for work that takes about this many nanoseconds.
 pub(super) fn useful(effort: usize, limit: usize) -> usize {

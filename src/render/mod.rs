@@ -476,7 +476,8 @@ impl Renderer {
 /// Makes masks, several at the same time if that is worth it.
 fn make(mut jobs: Vec<Job>, limit: usize, tools: &mut Vec<Tools>, store: &Store) {
     let mut letters = Vec::new();
-    let mut threads = 1;
+    // For the letters and for everything else.
+    let mut threads = [1, 1];
     if limit > 1 && !jobs.is_empty() {
         // Several events can wait for the same masks, and several runs for the
         // same letters. What takes longest comes first.
@@ -485,17 +486,25 @@ fn make(mut jobs: Vec<Job>, limit: usize, tools: &mut Vec<Tools>, store: &Store)
         letters.extend(jobs.iter().flat_map(Job::missing_letters));
         letters.sort_unstable_by_key(|letter| (Reverse(letter.effort), letter.place()));
         letters.dedup_by_key(|letter| letter.place());
-        let effort = letters.iter().map(|letter| letter.effort).sum::<usize>()
-            + jobs.iter().map(Job::effort).sum::<usize>();
-        threads = threads::useful(effort, limit);
+        let effort = letters.iter().map(|letter| letter.effort).sum();
+        threads[0] = threads::useful(effort, limit.min(letters.len()));
+        // Letters that are not made before are made by those who need them.
+        let rest = if threads[0] > 1 { 0 } else { effort };
+        let effort = jobs
+            .iter()
+            .map(Job::effort)
+            .fold(rest, usize::saturating_add);
+        threads[1] = threads::useful(effort, limit.min(jobs.len()));
     }
-    if tools.len() < threads {
-        tools.resize_with(threads, || Tools::new(&store.pool));
+    let most = threads[0].max(threads[1]);
+    if tools.len() < most {
+        tools.resize_with(most, || Tools::new(&store.pool));
     }
-    let tools = &mut tools[..threads];
-    if threads > 1 {
+    if threads[0] > 1 {
+        let tools = &mut tools[..threads[0]];
         share(letters.iter(), tools, |letter, tools| letter.make(tools));
     }
+    let tools = &mut tools[..threads[1]];
     share(jobs.iter(), tools, |job, tools| job.make(tools));
 }
 
