@@ -46,7 +46,7 @@ Keep the renderer from picture to picture, because it remembers what it has draw
 - `layers` returns masks with a place and a colour, for apps that paint with a graphics card. Most masks stay the same while something moves or fades, and have a number by which they are known, so each has to be uploaded only once.
 - `render` makes a new picture each time.
 
-Fonts are never loaded from the system: the app decides which ones to add. A letter that is missing in its font is taken from another one.
+Fonts are never loaded from the system: the app decides which ones to add, and `font_families` says what they are called. A letter that is missing in its font is taken from another one.
 
 For a subtitle track in a Matroska file, give `CodecPrivate` to `Script::parse`. Then add what `Event::from_matroska` makes of each packet to `script.events`.
 

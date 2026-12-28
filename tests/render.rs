@@ -143,10 +143,13 @@ fn missing_fonts() {
     let script = script(PLAIN, &[r"{\fnMoonforge}a"]);
     let empty = Renderer::new(200, 100).render(&script, 0);
     assert!(empty.pixels.iter().all(|v| *v == 0));
-    assert_eq!(
-        bounds(&renderer().render(&script, 0), WHITE),
-        Some([11, 11, 19, 18])
-    );
+    let mut renderer = renderer();
+    let frame = renderer.render(&script, 0);
+    assert_eq!(bounds(&frame, WHITE), Some([11, 11, 19, 18]));
+    assert_eq!(renderer.font_families(), ["Blocks"]);
+    renderer.add_font(&font("Moonforge"));
+    renderer.add_font(&font("Blocks"));
+    assert_eq!(renderer.font_families(), ["Blocks", "Moonforge"]);
 }
 
 #[test]

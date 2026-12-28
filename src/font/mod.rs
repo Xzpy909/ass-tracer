@@ -213,6 +213,12 @@ impl Font {
         self.data.get(*start..end)
     }
 
+    /// The names of its family.
+    fn families(&self) -> Vec<String> {
+        let table = self.table(b"name").unwrap_or_default();
+        self.names.families(table)
+    }
+
     fn read_measures(&mut self) -> Option<()> {
         let head = self.table(b"head")?;
         let units = f64::from(u16_at(head, 18).filter(|v| *v > 0)?);

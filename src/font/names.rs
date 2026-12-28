@@ -86,6 +86,14 @@ impl Names {
         }
     }
 
+    /// The names of the family as the font writes them.
+    pub(super) fn families(&self, table: &[u8]) -> Vec<String> {
+        let names = all(table, |id| matches!(id, 1 | 16)).map(|(.., name)| name);
+        names
+            .filter(|name| self.families.contains(&name.to_lowercase()))
+            .collect()
+    }
+
     /// What a name in lowercase means to this font. Those with PostScript
     /// outlines have another name that tells them apart.
     pub(super) fn meaning(&self, name: &str, is_postscript: bool) -> Called {
@@ -174,9 +182,25 @@ mod tests {
 
     #[test]
     fn without_names_for_windows() {
-        let names = Names::read(&names(&[(1, 1, "Calypso"), (1, 1, "Calypsö")]));
+        let table = names(&[(1, 1, "Calypso"), (1, 1, "Calypsö")]);
+        let names = Names::read(&table);
         assert_eq!(names.families, ["calypso"]);
+        assert_eq!(names.families(&table), ["Calypso"]);
         assert_eq!(names.meaning("calypso", false), Called::Family);
+    }
+
+    #[test]
+    fn families_as_the_font_writes_them() {
+        let table = names(&[
+            (3, 1, "Moonforge Semi"),
+            (3, 1, "Mondschmiede Ä"),
+            (3, 4, "Moonforge Semi Bold"),
+            (3, 16, "Moonforge"),
+            (1, 1, "Moonforge Mac"),
+        ]);
+        // Only those that scripts should use.
+        let families = Names::read(&table).families(&table);
+        assert_eq!(families, ["Moonforge Semi", "Mondschmiede Ä"]);
     }
 
     #[test]

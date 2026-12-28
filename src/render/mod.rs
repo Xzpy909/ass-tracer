@@ -236,7 +236,8 @@ impl Renderer {
     }
 
     /// Adds a TrueType or OpenType font, or a collection of them. Returns how
-    /// many typefaces could be read.
+    /// many typefaces could be read. [`Renderer::font_families`] says what they
+    /// are called.
     pub fn add_font(&mut self, data: &[u8]) -> usize {
         self.is_outdated = true;
         self.fonts.add(data)
@@ -249,6 +250,15 @@ impl Renderer {
             .iter()
             .map(|font| self.add_font(&font.data))
             .sum()
+    }
+
+    /// The names of all font families, in the order in which they were added.
+    /// Each comes once. A family can have several, in different languages.
+    ///
+    /// To compare them with those in a script, ignore upper and lower case, and
+    /// an `@` at the start, which only makes the text vertical.
+    pub fn font_families(&self) -> Vec<String> {
+        self.fonts.names()
     }
 
     /// Chooses the font family that replaces those that are missing. Without

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::Font;
@@ -36,6 +36,13 @@ impl FontSet {
         self.fonts.extend(fonts.into_iter().map(Arc::new));
         self.orders.clear();
         count
+    }
+
+    /// The names of all families, each of them once.
+    pub(crate) fn names(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let names = self.fonts.iter().flat_map(|font| font.families());
+        names.filter(|name| seen.insert(name.clone())).collect()
     }
 
     /// Returns whether it was another one before.
@@ -174,6 +181,7 @@ mod tests {
         assert_eq!(first(&mut set, "Moonforge 300", 900, true), light);
         // The weight matters more than the slope.
         assert_eq!(first(&mut set, "Moonforge", 700, true), bold);
+        assert_eq!(set.names(), ["Moonforge", "Calypso"]);
     }
 
     #[test]
