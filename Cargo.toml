@@ -2,10 +2,13 @@
 name = "ass-tracer"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 description = "Parser and renderer for ASS (Advanced SubStation Alpha) subtitles"
 license = "(MIT OR Apache-2.0) AND Unicode-3.0"
 repository = "https://github.com/Xzpy909/ass-tracer"
-publish = false
+keywords = ["ass", "ssa", "subtitles", "renderer", "karaoke"]
+categories = ["multimedia::video", "rendering", "parser-implementations"]
+exclude = ["/.github", "/CLAUDE.md", "/assets", "/tools"]
 
 [dependencies]
 

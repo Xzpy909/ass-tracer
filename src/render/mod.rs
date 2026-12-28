@@ -89,16 +89,22 @@ impl Frame {
 
 /// Draws subtitles.
 ///
-/// Fonts have to be given with [`Renderer::add_font`]; nothing is loaded from
-/// the system. What is not drawn yet: vertical text, and scripts whose letters
-/// change places, such as Devanagari.
+/// There are three ways to do it. [`Renderer::update`] keeps one picture and
+/// only paints what has changed, which is best for a video.
+/// [`Renderer::layers`] says what there is to paint, for those who have a
+/// graphics card do it. [`Renderer::render`] makes a new picture each time.
+/// All of them are much faster if one renderer is kept for the whole video,
+/// because it remembers what it has drawn.
 ///
-/// Letters are only kerned if the script has the header `Kerning: yes`. In
-/// text that is written from right to left, runs of different formatting go
-/// from left to right, unless the style has the encoding -1.
+/// Fonts have to be given with [`Renderer::add_font`] and
+/// [`Renderer::add_script_fonts`]; nothing is loaded from the system. Letters
+/// that are missing in the font of their style are taken from another one.
 ///
-/// Colours are those of the script, unless [`Renderer::set_color_space`] says
-/// what the video is like.
+/// Everything looks as in libass. Letters are only kerned if the script has
+/// the header `Kerning: yes`. In text that is written from right to left, runs
+/// of different formatting go from left to right, unless the style has the
+/// encoding -1. Colours are those of the script, unless
+/// [`Renderer::set_color_space`] says what the video is like.
 #[derive(Debug)]
 pub struct Renderer {
     width: u32,

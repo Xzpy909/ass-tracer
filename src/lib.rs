@@ -2,12 +2,31 @@
 //!
 //! [`Script::parse`] reads a whole file, or the header that Matroska stores
 //! for a subtitle track. [`Event::from_matroska`] reads one Matroska packet.
-//! [`parse_text`] splits the text of an event into plain text, line breaks,
-//! override tags and drawings. [`Renderer`] draws the events of a moment.
+//! [`Renderer`] draws the events of a moment:
+//!
+//! ```no_run
+//! use ass_tracer::{Renderer, Script};
+//!
+//! let script = Script::parse(&std::fs::read("subtitles.ass")?);
+//! let mut renderer = Renderer::new(1920, 1080);
+//! renderer.add_script_fonts(&script);
+//! renderer.add_font(&std::fs::read("fallback.ttf")?);
+//!
+//! // 12.5 seconds into the video. There is nothing to do if it looks the same
+//! // as before.
+//! if let Some(area) = renderer.update(&script, 12_500) {
+//!     let picture = renderer.picture();
+//!     println!("{} rows of {} are new", area.height, picture.height);
+//! }
+//! # Ok::<(), std::io::Error>(())
+//! ```
 //!
 //! Subtitles found in the wild are often a little broken, so nothing here
 //! fails: what cannot be understood is skipped, and [`Script::warnings`] says
 //! which lines were affected.
+//!
+//! [`parse_text`] splits the text of an event into plain text, line breaks,
+//! override tags and drawings, for those who want to know what is in it:
 //!
 //! ```
 //! use ass_tracer::{Script, Tag, TextItem, parse_text};

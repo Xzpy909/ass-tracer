@@ -132,6 +132,18 @@ fn threads_change_nothing() {
 }
 
 #[test]
+fn drawing_in_another_thread() {
+    let script = script("1,1,1,2,10,10,10", &MOVING);
+    let mut renderer = renderer();
+    let expected = (fresh(&script, 1000), renderer.layers(&script, 1000));
+    let thread = std::thread::spawn(move || {
+        let frame = renderer.render(&script, 1000);
+        (frame, renderer.layers(&script, 1000))
+    });
+    assert!(thread.join().unwrap() == expected);
+}
+
+#[test]
 fn painting_layers() {
     let script = script("1,1,1,2,10,10,10", &MOVING);
     let mut renderer = renderer();
