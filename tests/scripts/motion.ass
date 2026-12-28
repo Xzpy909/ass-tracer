@@ -1,0 +1,25 @@
+[Script Info]
+; Moments: 0 250 500 750 1000 1250 1500 1999
+; Everything that changes over time.
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,TeXGyreHeros,40,&H00FFFFFF,&H000000FF,&H00203040,&H80000000,0,0,0,0,100,100,0,0,1,2,2,5,60,60,30,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\move(200,60,1000,90)}Passing by
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\move(1000,140,300,140,500,1500)}Waiting first
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\pos(300,220)\fad(500,700)}In and out
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\pos(900,220)\fade(255,40,200,200,800,1200,1800)}Three levels
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\pos(300,320)\t(\fscx180\fscy60)}Growing
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\pos(900,320)\t(500,1500,2,\frz360\c&H0000FF&)}Rolling
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\pos(300,420)\t(0,1000,\blur8\bord6)\t(1000,2000,\blur0\bord0)}Breathing
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\pos(900,420)\t(\frx360\3c&H00FFFF&\shad10)}Tumbling
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\pos(640,520)\fs60\clip(300,480,320,560)\t(\clip(300,480,980,560))}Revealed step by step
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\pos(300,640)\fsp0\t(\fsp12\alpha&H90&)}Apart{\t(0,800,\fs70)} and up
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\pos(900,640)\t(0,600,\fax0.6)\t(600,1400,\fax-0.6)\t(1400,2000,\fax0)}Swaying

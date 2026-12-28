@@ -1,0 +1,27 @@
+[Script Info]
+; Moments: 500 1500 2500 3500 4500
+; How long lines are broken, and what margins do.
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+WrapStyle: 0
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,TeXGyreHeros,44,&H00FFFFFF,&H000000FF,&H00203040,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,60,60,30,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,When the bells of Moonforge rang for the third time, every lamp in the harbour went out at once and the sailors stopped singing.
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\q1}When the bells of Moonforge rang for the third time, every lamp in the harbour went out at once and the sailors stopped singing.
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\an8\q2}When the bells of Moonforge rang for the third time, every\nlamp in the harbour went out
+Dialogue: 0,0:00:02.00,0:00:03.00,Default,,300,300,90,,{\q3}When the bells of Moonforge rang for the third time, every lamp in the harbour went out.
+Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,{\an4}One\N\NThree\h\h\hspaces\N  indented{\fs70} large\N{\fs20}small {\fs60}Mix
+Dialogue: 0,0:00:03.00,0:00:04.00,Default,,200,0,0,,{\an1}Bottom left, far from the edge
+Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,200,0,,{\an9}Top right,\Nfar from the edge
+Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,{\a11}Middle right
+Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,The first line stays at the bottom.
+Dialogue: 0,0:00:04.10,0:00:05.00,Default,,0,0,0,,The second line avoids it.
+Dialogue: 0,0:00:04.20,0:00:05.00,Default,,0,0,0,,The third one, which is a little longer than the others because it has to be broken somewhere, avoids both of them.
+Dialogue: 1,0:00:04.00,0:00:05.00,Default,,0,0,0,,{\c&H00FFFF&}Another layer does not.

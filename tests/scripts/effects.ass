@@ -1,0 +1,18 @@
+[Script Info]
+; Moments: 0 1000 2500 4000 7000
+; Text that scrolls.
+ScriptType: v4.00+
+PlayResX: 640
+PlayResY: 360
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,TeXGyreHeros,24,&H00FFFFFF,&H000000FF,&H00203040,&H80000000,0,0,0,0,100,100,0,0,1,2,2,2,20,20,20,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,Banner;10;0;0,News from Moonforge: the bridge is open again, the bakery is not.
+Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,300,Banner;15;1;0,And the other way
+Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,Scroll up;40;300;20;0,{\an4}Written by\NCalypso\N\NMusic\NThe Whiplash
+Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,Scroll down;300;40;25,{\an6}Falling\Ndown

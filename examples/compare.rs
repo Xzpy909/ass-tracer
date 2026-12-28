@@ -1,0 +1,146 @@
+//! Draws scripts with this library and with libass, and says how much the
+//! pictures differ. A line `; Moments: 500 1500` in a script says when to look.
+//!
+//! ```text
+//! cc -O2 tools/libass_render.c -o target/libass_render $(pkg-config --cflags --libs libass)
+//! cargo run --release --example compare target/libass_render fonts/ tests/scripts/*
+//! ```
+//!
+//! Pictures that differ in more than one percent of what is drawn are kept in
+//! `target/compare`, libass on top, and make the program fail.
+
+use std::error::Error;
+use std::path::Path;
+use std::process::{Command, ExitCode};
+
+use ass_tracer::{Renderer, Script};
+
+/// The height of the pictures. The width follows from the script.
+const HEIGHT: u32 = 720;
+
+/// The share of different pixels that is still fine.
+const LIMIT: f64 = 0.01;
+
+fn main() -> Result<ExitCode, Box<dyn Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [libass, fonts, scripts @ ..] = &args[..] else {
+        return Err("usage: compare LIBASS_RENDER FONTS SCRIPTS...".into());
+    };
+    let folder = Path::new("target/compare");
+    std::fs::create_dir_all(folder)?;
+    let mut fonts_data = Vec::new();
+    for entry in std::fs::read_dir(fonts)? {
+        fonts_data.push((entry?.path(), Vec::new()));
+    }
+    fonts_data.sort();
+    for (path, data) in &mut fonts_data {
+        *data = std::fs::read(path)?;
+    }
+    let mut failed = 0;
+    for path in scripts {
+        let name = Path::new(path).file_stem().unwrap_or_default();
+        let name = name.to_string_lossy().into_owned();
+        let data = std::fs::read(path)?;
+        let text = String::from_utf8_lossy(&data);
+        let moments = text
+            .lines()
+            .find_map(|line| line.strip_prefix("; Moments:"));
+        let moments: Vec<&str> = moments.unwrap_or("0").split_whitespace().collect();
+        let script = Script::parse(&data);
+        let (x, y) = script.info.play_res();
+        let width = (HEIGHT * x).div_ceil(y);
+
+        let mut renderer = Renderer::new(width, HEIGHT);
+        renderer.set_default_font("Liberation Sans");
+        for (_, data) in &fonts_data {
+            renderer.add_font(data);
+        }
+        renderer.add_script_fonts(&script);
+        let output = folder.join(&name);
+        let done = Command::new(libass)
+            .args([path, &width.to_string(), &HEIGHT.to_string(), fonts])
+            .arg(&output)
+            .args(&moments)
+            .status()?;
+        if !done.success() {
+            return Err(format!("{libass} cannot draw {path}").into());
+        }
+        for moment in moments {
+            let file = folder.join(format!("{name}-{moment}.ppm"));
+            let theirs = std::fs::read(&file)?;
+            let theirs = &theirs[theirs.len() - (width * HEIGHT * 3) as usize..];
+            let frame = renderer.render(&script, moment.parse()?);
+            let ours: Vec<u8> = on_grey(&frame.pixels);
+            let share = difference(theirs, &ours, width as usize);
+            let bad = share > LIMIT;
+            println!(
+                "{:6.2} %  {name} {moment}{}",
+                share * 100.0,
+                if bad { "  <- different" } else { "" }
+            );
+            if bad {
+                failed += 1;
+                let mut both = format!("P6\n{width} {}\n255\n", 2 * HEIGHT).into_bytes();
+                both.extend(theirs);
+                both.extend(&ours);
+                std::fs::write(&file, both)?;
+            } else {
+                std::fs::remove_file(&file)?;
+            }
+        }
+    }
+    println!("{failed} different");
+    Ok(if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// What the picture looks like in front of grey, without alpha.
+fn on_grey(pixels: &[u8]) -> Vec<u8> {
+    let mut result = Vec::with_capacity(pixels.len() / 4 * 3);
+    for pixel in pixels.as_chunks::<4>().0 {
+        let behind = (128 * (255 - u32::from(pixel[3])) + 127) / 255;
+        let mix = |c: &u8| (u32::from(*c) + behind).min(255) as u8;
+        result.extend(pixel[..3].iter().map(mix));
+    }
+    result
+}
+
+/// The number of pixels that differ, compared to those that are not grey.
+///
+/// Edges can be off by a part of a pixel. So a pixel only counts if it is
+/// unlike all of its neighbours in the other picture.
+fn difference(a: &[u8], b: &[u8], width: usize) -> f64 {
+    let tolerance = 40;
+    let height = a.len() / 3 / width;
+    let unlike = |a: &[u8], b: &[u8], x: usize, y: usize| {
+        (0..3).any(|channel| {
+            let at = |x: usize, y: usize| i32::from(b[(y * width + x) * 3 + channel]);
+            let (mut low, mut high) = (255, 0);
+            for y in y.saturating_sub(1)..=(y + 1).min(height - 1) {
+                for x in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+                    low = low.min(at(x, y));
+                    high = high.max(at(x, y));
+                }
+            }
+            let own = i32::from(a[(y * width + x) * 3 + channel]);
+            own < low - tolerance || own > high + tolerance
+        })
+    };
+    let (mut different, mut drawn) = (0, 0);
+    for y in 0..height {
+        for x in 0..width {
+            let at = (y * width + x) * 3;
+            let (one, other) = (&a[at..at + 3], &b[at..at + 3]);
+            if one != [128; 3] || other != [128; 3] {
+                drawn += 1;
+            }
+            if one != other && (unlike(a, b, x, y) || unlike(b, a, x, y)) {
+                different += 1;
+            }
+        }
+    }
+    f64::from(different) / f64::from(drawn.max(1))
+}

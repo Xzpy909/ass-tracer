@@ -1,0 +1,36 @@
+[Script Info]
+; Moments: 500 1500 2500
+; Tags that change the look, one after the other.
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,TeXGyreHeros,44,&H00FFFFFF,&H000000FF,&H00203040,&H80000000,0,0,0,0,100,100,0,0,1,2,1,5,60,60,30,1
+Style: Other,TeXGyreTermes,50,&H0040C0FF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,0,5,60,60,30,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(640,60)}Plain {\b1}bold {\i1}both{\b0} italic{\i0} {\u1}under{\u0} {\s1}struck{\s0}
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(640,140)}{\bord0}none {\bord6}thick {\xbord8\ybord1}wide {\bord2\shad6}far {\xshad-8\yshad4}other side
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(640,220)}{\fs30}small {\fs70}large {\fs+5}larger {\fs44\fscx150}wide {\fscx60\fscy140}tall
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(640,320)}{\fsp10}spaced {\fsp-4}narrow{\fsp0} {\c&H0000FF&}red {\3c&H00FF00&}green {\1a&H80&}half {\alpha&HC0&}little
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(640,410)}{\rOther}Another {\r}and back {\fnDejaVu Sans}third {\fn}first
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(640,490)}{\blur2}soft {\blur6}softer {\blur0\be1}edge {\be8}edges {\be0\bord0\shad0\blur4}no outline
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(640,580)}{\1a&HFF&\bord3}hollow {\1a&HFF&\bord3\shad5}hollow with shadow
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\pos(640,660)\4a&H00&\1a&H60&\3a&H60&\shad8}Everything shines through
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(300,120)\frz30}Turned
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(640,120)\frx50}Lying down
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(980,120)\fry60}To the side
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(300,320)\frx30\fry-40\frz20\bord4\shad4}All three
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(640,320)\fax0.5}Slanted{\fax-0.5} back
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(980,320)\fay0.2}Downhill
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(300,540)\org(400,640)\frz-20}Around a point
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(640,540)\frz10\fscx150\blur3\bord5}Soft{\frz-10} waves
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(980,540)\fs90\fry40\frz90\fax0.3}Deep
+Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,{\pos(640,120)\fs80\clip(300,80,900,130)}Only a stripe of this
+Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,{\pos(640,260)\fs80\iclip(500,200,700,300)}Without its middle
+Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,{\pos(640,420)\fs90\bord4\clip(m 200 360 l 1080 360 640 520)}Through a triangle
+Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,{\pos(640,600)\fs90\bord4\shad6\iclip(2,m 1000 1100 b 1200 1000 1400 1000 1600 1100 b 1500 1300 1100 1300 1000 1100)}With a hole in it
