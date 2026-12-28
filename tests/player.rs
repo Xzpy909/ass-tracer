@@ -3,6 +3,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use ass_tracer::{
     Color, ColorMatrix, ColorSpace, Frame, Margins, Rect, Renderer, Rgb, Script, StyleOverrides,
 };
@@ -275,4 +277,26 @@ fn colors_of_videos() {
     assert_eq!(color(&old, Some(ColorMatrix::Bt601)), RED);
     assert_eq!(color(&old, Some(ColorMatrix::Bt709)), [255, 24, 0, 255]);
     assert_eq!(color(&new, Some(ColorMatrix::Bt709)), RED);
+}
+
+#[test]
+fn too_much_work() {
+    // Every letter is a run of its own, and takes some time.
+    let text: String = (0..18)
+        .map(|i| format!(r"{{\3c&H{i:02X}&\bord1\blur3}}a"))
+        .collect();
+    let script = script("1,1,0,7,10,10,10", &[&text]);
+    let mut renderer = renderer();
+    let mut end = |limit: Option<Duration>| {
+        renderer.set_limit(limit);
+        let frame = renderer.render(&script, 0);
+        bounds(&frame, WHITE).map(|[.., x1, _]| x1)
+    };
+    let all = end(None);
+    assert_eq!(all, Some(189));
+    assert_eq!(end(Some(Duration::from_secs(1))), all);
+    assert_eq!(end(Some(Duration::ZERO)), None);
+    // The first ones are still there.
+    let some = end(Some(Duration::from_micros(100)));
+    assert!(some > Some(20) && some < all, "{some:?}");
 }

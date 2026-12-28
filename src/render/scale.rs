@@ -1,6 +1,7 @@
 //! How script coordinates relate to pixels.
 
 use super::overrides::StyleOverrides;
+use crate::drawing::Point;
 use crate::raster::Area;
 use crate::script::ScriptInfo;
 
@@ -169,6 +170,14 @@ impl Scale {
     /// The size of the area that positions refer to.
     pub(super) fn play_res(&self) -> (f64, f64) {
         (self.columns.size, self.rows.size)
+    }
+
+    /// Pixels per unit for positions.
+    pub(super) fn unit(&self) -> Point {
+        Point {
+            x: self.columns.unit,
+            y: self.rows.unit,
+        }
     }
 
     /// The column of a position, when all corrections have been made.

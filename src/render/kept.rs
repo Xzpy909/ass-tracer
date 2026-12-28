@@ -4,7 +4,7 @@
 use std::sync::{Arc, OnceLock};
 
 use super::event::{Drawings, Format, Look, Moment, Program, Symbol};
-use super::glyphs::{Later, Manner, Pen, STEPS, Shape, Tools};
+use super::glyphs::{Later, Manner, Pen, STEPS, Shape, Tools, lines_effort};
 use super::layout::{Arrangement, Place};
 use super::overrides::StyleOverrides;
 use super::paint::{Layer, without};
@@ -42,6 +42,8 @@ pub(super) struct Shared<'a> {
     /// For events that are exactly placed, and for the others.
     pub(super) scales: [Scale; 2],
     pub(super) screen: Area,
+    /// About how many nanoseconds one event may take.
+    pub(super) limit: usize,
     /// What to do with colours before they are painted.
     pub(super) colors: Option<Conversion>,
 }
@@ -74,6 +76,8 @@ pub(super) struct Kept {
     /// Where it was put to avoid others. It stays there while it is visible.
     pub(super) home: Option<Area>,
     runs: Vec<KeptRun>,
+    /// Whether it might take too long to make all runs.
+    is_heavy: bool,
     clip: Option<ClipMask>,
     event_box: Arc<Mask>,
     pub(super) layers: Vec<Layer>,
@@ -180,6 +184,7 @@ impl Kept {
             shift: 0,
             home: None,
             runs: Vec::new(),
+            is_heavy: false,
             clip: None,
             event_box: Arc::default(),
             layers: Vec::new(),
@@ -275,6 +280,7 @@ impl Kept {
         let limits = self.pieces(scale, &place);
         let limits = limits.into_iter().fold(Area::default(), |a, b| a.union(&b));
         let now = shared.store.now();
+        let mut effort = self.clip_effort(shared.screen, scale);
         for kept in &mut self.runs {
             let look = &self.moment.formats[self.arrangement.runs[kept.index].format]
                 .0
@@ -306,8 +312,16 @@ impl Kept {
             let whole = (2 * shared.screen.size()).max(1 << 20);
             let is_visible = kept.run.window(from_start(limits), whole).is_some();
             let window = kept.run.window(from_start(shared.screen), whole);
-            kept.layers = window.filter(|_| is_visible).map(|window| {
-                let view = View { step, window };
+            let view = window
+                .filter(|_| is_visible)
+                .map(|window| View { step, window });
+            let view = view.filter(|view| {
+                if self.is_heavy {
+                    effort = effort.saturating_add(kept.run.whole_effort(*view));
+                }
+                effort <= shared.limit
+            });
+            kept.layers = view.map(|view| {
                 let layers = kept.run.layers(view, now);
                 if layers.get().is_none() {
                     jobs.push(Job {
@@ -319,6 +333,14 @@ impl Kept {
                 layers
             });
         }
+    }
+
+    /// About how many nanoseconds it takes to clip with a drawing.
+    fn clip_effort(&self, screen: Area, scale: Scale) -> usize {
+        self.program.shape_clip.as_ref().map_or(0, |clip| {
+            let longest = screen.width() + screen.height();
+            lines_effort(&clip.path, clip.length, scale.unit(), longest)
+        })
     }
 
     /// Turns the arrangement into runs that can be drawn.
@@ -336,6 +358,9 @@ impl Kept {
             let look = &self.moment.formats[run.format].0.look;
             self.runs.extend(builder.build(index, look, shared.store));
         }
+        let efforts = self.runs.iter().map(|kept| kept.run.most);
+        let clip = self.clip_effort(shared.screen, scale);
+        self.is_heavy = efforts.fold(clip, usize::saturating_add) > shared.limit;
     }
 
     /// The parts of the screen where the event can be seen.

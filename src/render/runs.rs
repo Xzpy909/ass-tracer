@@ -41,6 +41,8 @@ pub(super) struct Run {
     /// Whether outlines are so wide that it is faster to draw those of all
     /// letters at once.
     is_crowded: bool,
+    /// About how many nanoseconds it takes to make it as a whole.
+    pub(super) most: usize,
     made: Mutex<Vec<Made>>,
 }
 
@@ -79,7 +81,7 @@ pub(super) struct Slab {
 }
 
 /// Which masks of a run are wanted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct View {
     /// In which step of a pixel it starts.
     pub(super) step: (i32, i32),
@@ -132,7 +134,22 @@ fn split(shadow: Point) -> ((i32, i32), (u16, u16)) {
 }
 
 impl Slab {
+    /// The corners before it is turned, after it has grown to every side.
+    fn corners(&self, by: Point) -> [Point; 4] {
+        let (x0, x1) = (self.min.x - by.x, self.max.x + by.x);
+        let (y0, y1) = (self.min.y - by.y, self.max.y + by.y);
+        [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| Point { x, y })
+    }
+
     fn add_to(&self, out: &mut Polygons, border: Option<Point>, tools: &mut Tools) {
+        let corners = self.corners(border.unwrap_or_default());
+        let turned = match &self.local {
+            None => None,
+            Some(local) => match local.with_corners(corners) {
+                Some(turned) => Some(turned),
+                None => return,
+            },
+        };
         let [mut one, mut other] = std::mem::take(&mut tools.sides);
         one.clear();
         one.rect(self.min, self.max);
@@ -142,24 +159,22 @@ impl Slab {
             offset(&one, border, true, &mut other);
             result = &other;
         }
-        out.extend(result, |p| self.place(p));
+        out.extend(result, |p| {
+            let p = turned.map_or(p, |turned| turned.apply(p));
+            p.moved(self.at)
+        });
         tools.sides = [one, other];
     }
 
-    fn place(&self, p: Point) -> Point {
-        let p = self.local.map_or(p, |local| local.apply(p));
-        Point {
-            x: p.x + self.at.x,
-            y: p.y + self.at.y,
-        }
-    }
-
     fn area(&self, border: Point) -> Area {
-        let (x0, x1) = (self.min.x - border.x, self.max.x + border.x);
-        let (y0, y1) = (self.min.y - border.y, self.max.y + border.y);
-        let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
-        let corners = corners.map(|(x, y)| self.place(Point { x, y }));
-        let area = Bounds::around(corners).map(Area::around);
+        let corners = self.corners(border);
+        let bounds = match &self.local {
+            None => Bounds::around(corners),
+            Some(local) => local
+                .with_corners(corners)
+                .and_then(|turned| turned.bounds()),
+        };
+        let area = bounds.map(|bounds| Area::around(bounds.moved(self.at)));
         area.unwrap_or_default()
     }
 }
@@ -205,7 +220,6 @@ impl Run {
             key.push(local.is_some().into());
             if let Some(local) = local {
                 key.extend(local.rows.into_iter().flat_map(bits));
-                key.extend(bits([local.closest]));
             }
         }
         key
@@ -236,18 +250,17 @@ impl Run {
                 letter.area = letter.pen.area(&letter.shape, false);
             }
         }
+        self.most = self.whole_effort(View::default());
     }
 
     /// The part of the run that has to be made, so that everything is right
     /// inside of some limits. There may be nothing at all.
     pub(super) fn window(&self, limits: Area, whole: usize) -> Option<Option<Area>> {
         let (x, y) = self.softness;
-        // What is just outside can have a shadow inside.
+        let near = |limits: Area| limits.grown(x + 1, y + 1).intersect(&self.area);
+        // What is outside can have a shadow inside.
         let (shadow, _) = split(self.effects.shadow);
-        let around = limits
-            .union(&limits.moved(-shadow.0, -shadow.1))
-            .grown(x + 1, y + 1);
-        let needed = around.intersect(&self.area);
+        let needed = near(limits).union(&near(limits.moved(-shadow.0, -shadow.1)));
         if needed.is_empty() {
             return None;
         }
@@ -308,8 +321,8 @@ impl Run {
                 shape: letter.shape.clone(),
                 step,
                 with_outline,
+                effort: 1500 + letter.area.size() / 2 + letter.pen.effort(&letter.shape, 1 << 12),
                 masks,
-                effort: 1500 + letter.area.size() / 2,
             })
         })
     }
@@ -319,9 +332,34 @@ impl Run {
     pub(super) fn effort(&self, view: View) -> usize {
         let (x, y) = self.softness;
         let size = view.window.unwrap_or(self.area).grown(x, y).size();
-        let is_soft = self.effects.blur != Point::default() || self.effects.edge_blur > 0;
+        let is_soft = self.effects.blur != Point::default();
+        let edges = size.saturating_mul(self.effects.edge_blur as usize) / 5;
         let outlines = if self.is_crowded { 2 * size } else { 0 };
-        size / 4 + if is_soft { size } else { 0 } + outlines
+        size / 4 + if is_soft { size } else { 0 } + edges + outlines
+    }
+
+    /// The same with all letters, whether they are still missing or not. This
+    /// is made for large things and does not have to be exact.
+    pub(super) fn whole_effort(&self, view: View) -> usize {
+        let window = view.window.unwrap_or(self.area);
+        let around = window.width() + window.height();
+        // The edge of an outline is twice as long.
+        let (masks, edges) = if self.effects.has_outline {
+            (2, 3)
+        } else {
+            (1, 1)
+        };
+        let letters = self.letters.iter().map(|letter| {
+            let (pixel, _) = letter.start(view);
+            let visible = letter.area.moved(pixel.0, pixel.1).intersect(&window);
+            let lines = letter.pen.effort(&letter.shape, around);
+            if visible.is_empty() {
+                0
+            } else {
+                10_000 + masks * visible.size() + edges * lines
+            }
+        });
+        letters.fold(self.effort(view), usize::saturating_add)
     }
 
     /// Makes the masks.

@@ -17,6 +17,7 @@ mod threads;
 use std::cmp::Reverse;
 use std::num::NonZero;
 use std::thread;
+use std::time::Duration;
 
 use crate::color::{ColorSpace, Conversion};
 use crate::font::FontSet;
@@ -35,6 +36,9 @@ use threads::share;
 
 /// Sizes have to fit into the coordinates used for drawing.
 const MAX_SIDE: u32 = 1 << 15;
+
+/// How long the drawing of one event may take, if nobody says something else.
+const LIMIT: Duration = Duration::from_millis(250);
 
 /// A picture to lay over the video.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -105,6 +109,7 @@ pub struct Renderer {
     color_space: Option<ColorSpace>,
     fonts: FontSet,
     threads: usize,
+    limit: Option<Duration>,
     /// The script that is drawn, as far as all events depend on it.
     known: Option<Known>,
     /// The events that are visible, from back to front.
@@ -141,6 +146,7 @@ impl Renderer {
             color_space: None,
             fonts: FontSet::default(),
             threads: thread::available_parallelism().map_or(1, NonZero::get),
+            limit: Some(LIMIT),
             known: None,
             kept: Vec::new(),
             drawings: Drawings::default(),
@@ -203,6 +209,17 @@ impl Renderer {
     /// this, it is one for each processor.
     pub fn set_threads(&mut self, count: usize) {
         self.threads = count.max(1);
+    }
+
+    /// Sets about how long the drawing of a single event may take. The parts
+    /// that come after that are left out, so that a mistake in a script does
+    /// not stop the video. Without this call, it is a quarter of a second.
+    ///
+    /// Nobody looks at a clock. The time is estimated from the size of
+    /// everything, so that pictures are the same on all computers.
+    pub fn set_limit(&mut self, limit: Option<Duration>) {
+        self.limit = limit;
+        self.known = None;
     }
 
     /// Adds a TrueType or OpenType font, or a collection of them. Returns how
@@ -336,6 +353,9 @@ impl Renderer {
             overrides: &self.overrides,
             scales,
             screen,
+            limit: self.limit.map_or(usize::MAX, |limit| {
+                usize::try_from(limit.as_nanos()).unwrap_or(usize::MAX)
+            }),
             colors: Conversion::new(script.info.color_space(), self.color_space),
         };
         for kept in &mut self.kept {
@@ -417,6 +437,7 @@ impl Renderer {
                         overrides: &self.overrides,
                         scales,
                         screen: Area::default(),
+                        limit: 0,
                         colors: None,
                     };
                     let mut kept = Kept::new(index, event, &mut shared, &mut self.drawings);

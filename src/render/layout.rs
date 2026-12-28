@@ -385,14 +385,22 @@ fn character(
             x,
             y: round(-glyph.y * size.y),
         });
+        if let Some(id) = glyph.id {
+            letter.line = letter.line.max(x + round(font.width(id) * size.x));
+        }
         letter.advance += round(glyph.advance * size.x);
         if let Some((left, right)) = glyph.edges {
-            let (left, right) = (x + left * size.x, x + right * size.x);
+            let (left, right) = (x + round(left * size.x), x + round(right * size.x));
             let (a, b) = edges.unwrap_or((left, right));
             edges = Some((a.min(left), b.max(right)));
         }
     }
-    letter.line = letter.advance;
+    let has_line = (look.underline && font.underline.is_some())
+        || (look.strike_out && font.strike_out.is_some());
+    if has_line && letter.line > 0.0 {
+        let (left, right) = edges.unwrap_or_default();
+        edges = Some((left.min(0.0), right.max(letter.line)));
+    }
     if !glyphs.is_empty() {
         letter.advance += round(look.spacing * scale.x / scale.aspect * look.scale.x);
     }

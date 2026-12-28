@@ -92,6 +92,8 @@ pub(super) struct Drawing {
     pub(super) path: Path,
     /// Around all points, also those that the pen only moves to.
     pub(super) bounds: Bounds,
+    /// About how long all lines are together, horizontally and vertically.
+    pub(super) length: Point,
 }
 
 /// All shapes that are in use.
@@ -138,6 +140,7 @@ impl Drawings {
             self.count = self.count.wrapping_add(1);
             Arc::new(Drawing {
                 number: self.count,
+                length: path.length(),
                 path,
                 bounds,
             })
@@ -182,6 +185,8 @@ pub(super) struct Clip {
 pub(super) struct ShapeClip {
     pub(super) inverse: bool,
     pub(super) path: Path,
+    /// About how long all lines are together, horizontally and vertically.
+    pub(super) length: Point,
 }
 
 /// The text of an event with all tags understood.
@@ -326,7 +331,7 @@ impl Program {
         let items = parse_text(&event.text);
         let is_placed = effect.is_some() || items.iter().any(places);
         // Viewers can only change those that do not have an exact place.
-        let overrides = Some(overrides).filter(|_| !is_placed);
+        let overrides = (!is_placed).then_some(overrides);
         let mut style = script.style(&event.style).into_owned();
         if let Some(overrides) = overrides {
             overrides.apply(&mut style, f64::from(height));
@@ -744,9 +749,13 @@ impl Reader<'_> {
             } => {
                 let scale = drawing_scale(level);
                 let scale = Point { x: scale, y: scale };
-                program.shape_clip.get_or_insert_with(|| ShapeClip {
-                    inverse,
-                    path: Path::from_drawing(commands).placed(scale, Point::default()),
+                program.shape_clip.get_or_insert_with(|| {
+                    let path = Path::from_drawing(commands).placed(scale, Point::default());
+                    ShapeClip {
+                        inverse,
+                        length: path.length(),
+                        path,
+                    }
                 });
             }
             Tag::Encoding(encoding) => {

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use super::event::Drawing;
-use super::project::Local;
+use super::project::{Local, Projection};
 use crate::drawing::Point;
 use crate::font::{Font, Outline, SLANT};
 use crate::path::{Bounds, Path, Polygons, offset};
@@ -17,7 +17,11 @@ pub(super) type Later<T> = Arc<OnceLock<T>>;
 /// Letters are placed in steps of this part of a pixel.
 pub(super) const STEPS: i32 = 8;
 
-/// Something that cannot be drawn as a whole.
+/// How much larger letters are made at most before they are turned. More only
+/// takes longer.
+const MAX_ZOOM: f64 = 32.0;
+
+/// Nothing can be drawn outside of this.
 const ENDLESS: Area = Area {
     x0: i32::MIN / 4,
     y0: i32::MIN / 4,
@@ -85,6 +89,14 @@ pub(super) fn bits<const N: usize>(values: [f64; N]) -> [u64; N] {
     values.map(|v| (v + 0.0).to_bits())
 }
 
+/// About how many nanoseconds the lines of a path take when it is filled.
+pub(super) fn lines_effort(path: &Path, length: Point, scale: Point, longest: usize) -> usize {
+    let count = path.segments.len();
+    let pixels = (length.x * scale.x.abs() + length.y * scale.y.abs()) as usize;
+    let pixels = pixels.min(count.saturating_mul(longest));
+    pixels.saturating_mul(4).saturating_add(1500 * count)
+}
+
 impl Shape {
     /// Tells the shapes of a font apart, or the drawings.
     pub(super) fn number(&self) -> u32 {
@@ -106,7 +118,6 @@ impl Manner {
         }
         if let Some(local) = &self.local {
             key.extend(local.rows.into_iter().flat_map(bits));
-            key.extend(bits([local.closest]));
         }
         key
     }
@@ -132,18 +143,14 @@ impl Manner {
 
     /// The pixels that a letter can touch.
     fn area(&self, bounds: Bounds, by: Point, at: Point) -> Area {
-        let mut corners = self.corners(bounds, by);
-        if let Some(local) = &self.local {
-            if local.is_mirrored(corners).is_none() {
-                return ENDLESS;
-            }
-            corners = corners.map(|p| local.apply(p));
-        }
-        let moved = corners.map(|p| Point {
-            x: p.x + at.x,
-            y: p.y + at.y,
-        });
-        let area = Bounds::around(moved).map(Area::around);
+        let corners = self.corners(bounds, by);
+        let bounds = match &self.local {
+            None => Bounds::around(corners),
+            Some(local) => local
+                .with_corners(corners)
+                .and_then(|turned| turned.bounds()),
+        };
+        let area = bounds.map(|bounds| Area::around(bounds.moved(at)));
         area.unwrap_or_default().intersect(&ENDLESS)
     }
 
@@ -191,6 +198,25 @@ impl Pen {
         }
     }
 
+    /// About how many nanoseconds the edges of a shape take, if no line goes
+    /// through more than a certain number of pixels.
+    pub(super) fn effort(&self, shape: &Shape, longest: usize) -> usize {
+        match shape {
+            Shape::Drawing(drawing) => {
+                lines_effort(&drawing.path, drawing.length, self.manner.scale, longest)
+            }
+            // Those of letters are too few to matter, unless they are
+            // stretched so much that each of them goes through everything.
+            Shape::Glyph(_) if self.manner.local.is_none() => 0,
+            Shape::Glyph(_) => self.with_path(shape, |_, bounds| {
+                let zero = Point::default();
+                let work = bounds.and_then(|bounds| Work::new(&self.manner, bounds, zero, None));
+                let zoom = work.map_or(0, |work| work.zoom as usize);
+                if zoom > 8 { 50 * zoom * longest } else { 0 }
+            }),
+        }
+    }
+
     /// The pixels that a letter can touch, wherever in a pixel it starts.
     pub(super) fn area(&self, shape: &Shape, with_outline: bool) -> Area {
         let width = if with_outline {
@@ -211,10 +237,14 @@ impl Pen {
             let Some(bounds) = bounds else {
                 return f64::INFINITY;
             };
+            let corners = manner.corners(bounds, Point::default());
             match &manner.local {
-                None => manner.corners(bounds, Point::default())[0].x,
+                None => corners[0].x,
                 Some(local) => {
-                    let place = |p: Point| local.apply(manner.upright(p));
+                    let Some(turned) = local.with_corners(corners) else {
+                        return f64::INFINITY;
+                    };
+                    let place = |p: Point| turned.apply(manner.upright(p));
                     let points = path.segments.iter().map(|segment| segment.map(place));
                     let turned = Path {
                         segments: points.collect(),
@@ -268,7 +298,7 @@ impl Pen {
             y: f64::from(y) / f64::from(STEPS),
         };
         self.with_path(shape, |path, bounds| {
-            let work = bounds.map(|bounds| Work::new(&self.manner, bounds, at, window));
+            let work = bounds.and_then(|bounds| Work::new(&self.manner, bounds, at, window));
             let masks = work.map(|work| work.draw(path, with_outline, tools));
             masks.unwrap_or_default()
         })
@@ -277,7 +307,8 @@ impl Pen {
     /// Whether [`Pen::surround`] works for a letter.
     pub(super) fn can_surround(&self, shape: &Shape) -> bool {
         self.with_path(shape, |_, bounds| {
-            let work = bounds.map(|bounds| Work::new(&self.manner, bounds, Point::default(), None));
+            let zero = Point::default();
+            let work = bounds.and_then(|bounds| Work::new(&self.manner, bounds, zero, None));
             work.is_none_or(|work| work.mirrored.is_some())
         })
     }
@@ -295,8 +326,8 @@ impl Pen {
         tools: &mut Tools,
     ) {
         self.with_path(shape, |path, bounds| {
-            if let Some(bounds) = bounds {
-                let work = Work::new(&self.manner, bounds, at, None);
+            let work = bounds.and_then(|bounds| Work::new(&self.manner, bounds, at, None));
+            if let Some(work) = work {
                 work.surround(path, clockwise, around, tools);
             }
         });
@@ -309,6 +340,8 @@ struct Work<'a> {
     bounds: Bounds,
     at: Point,
     window: Option<Area>,
+    /// How it is turned.
+    turned: Option<Projection>,
     /// How much larger the upright letter is made, so that it is precise
     /// enough after it was turned.
     zoom: f64,
@@ -318,22 +351,29 @@ struct Work<'a> {
 }
 
 impl<'a> Work<'a> {
-    fn new(manner: &'a Manner, bounds: Bounds, at: Point, window: Option<Area>) -> Self {
-        let (mut zoom, mut mirrored) = (1.0, Some(false));
+    /// Returns nothing if the letter is behind the eye.
+    fn new(manner: &'a Manner, bounds: Bounds, at: Point, window: Option<Area>) -> Option<Self> {
+        let (mut turned, mut zoom, mut mirrored) = (None, 1.0, Some(false));
         if let Some(local) = &manner.local {
-            let corners = manner.corners(bounds, manner.width());
-            let growth = local.growth(corners);
-            zoom = if growth > 1.01 { growth.min(1e4) } else { 1.0 };
-            mirrored = local.is_mirrored(corners);
+            let projection = local.with_corners(manner.corners(bounds, manner.width()))?;
+            let growth = projection.growth();
+            zoom = if growth > 1.01 {
+                growth.min(MAX_ZOOM)
+            } else {
+                1.0
+            };
+            mirrored = projection.is_mirrored();
+            turned = Some(projection);
         }
-        Self {
+        Some(Self {
             manner,
             bounds,
             at,
             window,
+            turned,
             zoom,
             mirrored,
-        }
+        })
     }
 
     /// The contours before they are turned.
@@ -350,8 +390,8 @@ impl<'a> Work<'a> {
 
     /// Turns a point.
     fn place(&self, p: Point) -> Point {
-        self.manner.local.as_ref().map_or(p, |local| {
-            local.apply(Point {
+        self.turned.as_ref().map_or(p, |turned| {
+            turned.apply(Point {
                 x: p.x / self.zoom,
                 y: p.y / self.zoom,
             })
@@ -409,7 +449,7 @@ impl<'a> Work<'a> {
             area = area.intersect(&window);
         }
         let mut mask = Mask::new(area);
-        if self.manner.local.is_none() {
+        if self.turned.is_none() {
             let turns = tools.canvas.fill(&mut mask, shapes, self.at, depth);
             return (mask, turns);
         }
@@ -473,13 +513,7 @@ impl<'a> Work<'a> {
             let side = &mut tools.sides[0];
             side.clear();
             offset(&tools.polygons, pen, left, side);
-            around[usize::from(list)].extend(side, |p| {
-                let p = self.place(p);
-                Point {
-                    x: p.x + self.at.x,
-                    y: p.y + self.at.y,
-                }
-            });
+            around[usize::from(list)].extend(side, |p| self.place(p).moved(self.at));
         };
         match clockwise {
             Some(clockwise) => add(clockwise != mirrored, !clockwise),

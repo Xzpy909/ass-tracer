@@ -9,6 +9,15 @@ pub struct Point {
     pub y: f64,
 }
 
+impl Point {
+    pub(crate) fn moved(self, by: Self) -> Self {
+        Self {
+            x: self.x + by.x,
+            y: self.y + by.y,
+        }
+    }
+}
+
 /// One step of a vector drawing.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DrawCommand {

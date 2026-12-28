@@ -3,12 +3,13 @@
 use super::event::Look;
 use super::scale::Scale;
 use crate::drawing::Point;
+use crate::path::Bounds;
 
 /// The distance of the eye from the screen, in pixels of the video.
 const DISTANCE: f64 = 312.5;
 
-/// How much closer to the eye than the screen anything can get.
-const CLOSEST: f64 = 1.0 / 16.0;
+/// How much closer to the eye than the middle of its letter anything can get.
+const CLOSEST: f64 = 0.1;
 
 /// How text with a certain look is turned around a center.
 #[derive(Debug)]
@@ -28,8 +29,16 @@ pub(super) struct Local {
     /// Three rows for x, y and depth. The results for x and y have to be
     /// divided by the depth.
     pub(super) rows: [[f64; 3]; 3],
+}
+
+/// The same for something with a certain size.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Projection {
+    rows: [[f64; 3]; 3],
+    /// The corners of what is turned.
+    corners: [Point; 4],
     /// The least depth.
-    pub(super) closest: f64,
+    closest: f64,
 }
 
 impl Turn {
@@ -81,11 +90,10 @@ impl Turn {
         // Letters lean over from their top, not from their baseline.
         let start = (at.x + ascent * slant.x, at.y);
         let [x, y, z] = [0, 1, 2].map(|i| row(i, start.0, start.1));
-        let closest = distance * CLOSEST;
         let depth = z + distance;
         // Everything is divided by this. If the start of the letter itself
         // is too close, the rest of it might still be visible.
-        let unit = depth.max(closest);
+        let unit = depth.max(distance * CLOSEST);
         let (scale_x, scale_y) = (distance * aspect / unit, distance / unit);
         let origin = Point {
             x: x * scale_x,
@@ -106,7 +114,6 @@ impl Turn {
                 other(linear[1], scale_y, y, origin.y),
                 depths,
             ],
-            closest: closest / unit,
         };
         (origin, local)
     }
@@ -118,6 +125,26 @@ impl Turn {
 }
 
 impl Local {
+    /// Gets ready to turn something that has these corners. What is behind the
+    /// eye cannot be seen.
+    pub(super) fn with_corners(&self, corners: [Point; 4]) -> Option<Projection> {
+        let [.., depth] = self.rows;
+        let middle = corners.map(|p| depth[0] * p.x + depth[1] * p.y);
+        let middle = middle.into_iter().sum::<f64>() / 4.0 + depth[2];
+        (middle > 0.0).then_some(Projection {
+            rows: self.rows,
+            corners,
+            closest: middle * CLOSEST,
+        })
+    }
+}
+
+impl Projection {
+    fn depth(&self, p: Point) -> f64 {
+        let [.., z] = self.rows;
+        z[0] * p.x + z[1] * p.y + z[2]
+    }
+
     pub(super) fn apply(&self, p: Point) -> Point {
         let [x, y, z] = self.rows.map(|row| row[0] * p.x + row[1] * p.y + row[2]);
         let z = z.max(self.closest);
@@ -129,22 +156,40 @@ impl Local {
         }
     }
 
-    /// By how much lengths grow at most in a rectangle.
-    pub(super) fn growth(&self, corners: [Point; 4]) -> f64 {
-        let [x, y, z] = self.rows;
-        let depth = |p: Point| (z[0] * p.x + z[1] * p.y + z[2]).max(self.closest);
-        let least = corners.map(depth).into_iter().fold(f64::INFINITY, f64::min);
+    /// The rectangle around everything on the screen.
+    pub(super) fn bounds(&self) -> Option<Bounds> {
+        // Where something gets too close, there is a bend.
+        let sides = (0..4).filter_map(|i| {
+            let (a, b) = (self.corners[i], self.corners[(i + 1) % 4]);
+            let (near, far) = (self.depth(a) - self.closest, self.depth(b) - self.closest);
+            (near * far < 0.0).then(|| {
+                let t = near / (near - far);
+                Point {
+                    x: a.x + (b.x - a.x) * t,
+                    y: a.y + (b.y - a.y) * t,
+                }
+            })
+        });
+        let points = self.corners.into_iter().chain(sides);
+        Bounds::around(points.map(|p| self.apply(p)))
+    }
+
+    /// By how much lengths grow at most.
+    pub(super) fn growth(&self) -> f64 {
+        let [x, y, _] = self.rows;
+        let depths = self.corners.map(|p| self.depth(p).max(self.closest));
+        let least = depths.into_iter().fold(f64::INFINITY, f64::min);
         let longest = (x[0].hypot(y[0])).max(x[1].hypot(y[1]));
         longest / least
     }
 
-    /// Whether the letter is seen from behind, which turns contours around.
-    /// This is unknown if a part of it is too close.
-    pub(super) fn is_mirrored(&self, corners: [Point; 4]) -> Option<bool> {
+    /// Whether it is seen from behind, which turns contours around. This is
+    /// unknown if a part of it is too close.
+    pub(super) fn is_mirrored(&self) -> Option<bool> {
         let [x, y, z] = self.rows;
-        let visible = |p: Point| z[0] * p.x + z[1] * p.y + z[2] > self.closest;
         let turned = x[0] * (y[1] * z[2] - y[2] * z[1]) - x[1] * (y[0] * z[2] - y[2] * z[0])
             + x[2] * (y[0] * z[1] - y[1] * z[0]);
-        corners.into_iter().all(visible).then_some(turned < 0.0)
+        let is_whole = self.corners.iter().all(|p| self.depth(*p) > self.closest);
+        is_whole.then_some(turned < 0.0)
     }
 }

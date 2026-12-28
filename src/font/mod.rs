@@ -275,14 +275,18 @@ impl Font {
         glyph
     }
 
+    /// How wide a glyph is.
+    pub(crate) fn width(&self, glyph: u16) -> f64 {
+        let index = usize::from(glyph).min(self.advance_count.saturating_sub(1));
+        let table = self.table(b"hmtx");
+        let width = table.and_then(|table| u16_at(table, 4 * index));
+        f64::from(width.unwrap_or(0))
+    }
+
     /// How far the next glyph is from this one.
     pub(crate) fn advance(&self, glyph: u16) -> f64 {
-        let index = usize::from(glyph).min(self.advance_count.saturating_sub(1));
-        let advance = self
-            .table(b"hmtx")
-            .and_then(|table| u16_at(table, 4 * index));
         let pixels = LOADED_HEIGHT / (self.ascent + self.descent);
-        (f64::from(advance.unwrap_or(0)) * pixels).round() / pixels
+        (self.width(glyph) * pixels).round() / pixels
     }
 
     /// The shape of a glyph, which is only read once.

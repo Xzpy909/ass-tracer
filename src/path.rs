@@ -59,6 +59,13 @@ impl Bounds {
         }
         Some(bounds)
     }
+
+    pub(crate) fn moved(self, by: Point) -> Self {
+        Self {
+            min: self.min.moved(by),
+            max: self.max.moved(by),
+        }
+    }
 }
 
 fn mix(a: Point, b: Point, t: f64) -> Point {
@@ -69,6 +76,28 @@ fn mix(a: Point, b: Point, t: f64) -> Point {
 }
 
 impl Path {
+    /// How far it goes in each direction, forth and back. Curves are taken to
+    /// go through all of their points.
+    pub(crate) fn length(&self) -> Point {
+        let (mut length, mut last) = (Point::default(), Point::default());
+        for segment in &self.segments {
+            let (is_drawn, points): (bool, &[Point]) = match segment {
+                Segment::Move(p) => (false, &[*p]),
+                Segment::Line(p) => (true, &[*p]),
+                Segment::Quad(a, p) => (true, &[*a, *p]),
+                Segment::Curve(a, b, p) => (true, &[*a, *b, *p]),
+            };
+            for p in points {
+                if is_drawn {
+                    length.x += (p.x - last.x).abs();
+                    length.y += (p.y - last.y).abs();
+                }
+                last = *p;
+            }
+        }
+        length
+    }
+
     pub(crate) fn move_to(&mut self, p: Point) {
         self.segments.push(Segment::Move(p));
     }
