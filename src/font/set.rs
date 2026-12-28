@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::Font;
@@ -38,9 +38,22 @@ impl FontSet {
         count
     }
 
-    pub(crate) fn set_default(&mut self, name: &str) {
-        self.default = name.to_lowercase();
-        self.orders.clear();
+    /// The names of all families, each of them once.
+    pub(crate) fn names(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let names = self.fonts.iter().flat_map(|font| font.families());
+        names.filter(|name| seen.insert(name.clone())).collect()
+    }
+
+    /// Returns whether it was another one before.
+    pub(crate) fn set_default(&mut self, name: &str) -> bool {
+        let name = name.to_lowercase();
+        let is_new = name != self.default;
+        if is_new {
+            self.default = name;
+            self.orders.clear();
+        }
+        is_new
     }
 
     pub(crate) fn get(&self, index: usize) -> &Arc<Font> {
@@ -168,6 +181,7 @@ mod tests {
         assert_eq!(first(&mut set, "Moonforge 300", 900, true), light);
         // The weight matters more than the slope.
         assert_eq!(first(&mut set, "Moonforge", 700, true), bold);
+        assert_eq!(set.names(), ["Moonforge", "Calypso"]);
     }
 
     #[test]

@@ -94,7 +94,9 @@ impl Frame {
 /// [`Renderer::layers`] says what there is to paint, for those who have a
 /// graphics card do it. [`Renderer::render`] makes a new picture each time.
 /// All of them are much faster if one renderer is kept for the whole video,
-/// because it remembers what it has drawn.
+/// because it remembers what it has drawn. Its settings and the script can be
+/// changed at any time. The fonts stay, and text that is visible moves if it
+/// belongs somewhere else.
 ///
 /// Fonts have to be given with [`Renderer::add_font`] and
 /// [`Renderer::add_script_fonts`]; nothing is loaded from the system. Letters
@@ -118,6 +120,8 @@ pub struct Renderer {
     limit: Option<Duration>,
     /// The script that is drawn, as far as all events depend on it.
     known: Option<Known>,
+    /// Whether something else that they depend on is new, such as a font.
+    is_outdated: bool,
     /// The events that are visible, from back to front.
     kept: Vec<Kept>,
     drawings: Drawings,
@@ -154,6 +158,7 @@ impl Renderer {
             threads: thread::available_parallelism().map_or(1, NonZero::get),
             limit: Some(LIMIT),
             known: None,
+            is_outdated: false,
             kept: Vec::new(),
             drawings: Drawings::default(),
             store: Store::default(),
@@ -179,23 +184,27 @@ impl Renderer {
 
     /// Says where the video is in the pictures, if it does not fill them.
     pub fn set_margins(&mut self, margins: Margins) {
-        self.margins = margins;
-        self.start_again();
+        if change(&mut self.margins, margins) {
+            self.start_again();
+        }
     }
 
     /// Changes how ordinary subtitles look, for viewers who want them larger,
     /// for example.
     pub fn set_overrides(&mut self, overrides: StyleOverrides) {
-        self.overrides = overrides;
-        self.start_again();
+        if change(&mut self.overrides, overrides) {
+            self.start_again();
+        }
     }
 
     /// Sets the size at which the video is stored. It matters for videos with
     /// pixels that are not square, and for scripts whose outlines are not
     /// scaled.
     pub fn set_video_size(&mut self, width: u32, height: u32) {
-        self.video_size = Some((width, height)).filter(|(w, h)| *w > 0 && *h > 0);
-        self.start_again();
+        let size = Some((width, height)).filter(|(w, h)| *w > 0 && *h > 0);
+        if change(&mut self.video_size, size) {
+            self.start_again();
+        }
     }
 
     /// Says how the video stores its colours, so that those of the subtitles
@@ -206,8 +215,7 @@ impl Renderer {
     /// clear. Without this call, or with `None` for videos that are stored as
     /// red, green and blue, all colours stay as they are in the script.
     pub fn set_color_space(&mut self, video: Option<ColorSpace>) {
-        self.color_space = video;
-        self.known = None;
+        self.is_outdated |= change(&mut self.color_space, video);
     }
 
     /// Sets how many threads may draw at the same time. They only run during
@@ -224,14 +232,14 @@ impl Renderer {
     /// Nobody looks at a clock. The time is estimated from the size of
     /// everything, so that pictures are the same on all computers.
     pub fn set_limit(&mut self, limit: Option<Duration>) {
-        self.limit = limit;
-        self.known = None;
+        self.is_outdated |= change(&mut self.limit, limit);
     }
 
     /// Adds a TrueType or OpenType font, or a collection of them. Returns how
-    /// many typefaces could be read.
+    /// many typefaces could be read. [`Renderer::font_families`] says what they
+    /// are called.
     pub fn add_font(&mut self, data: &[u8]) -> usize {
-        self.known = None;
+        self.is_outdated = true;
         self.fonts.add(data)
     }
 
@@ -244,11 +252,19 @@ impl Renderer {
             .sum()
     }
 
+    /// The names of all font families, in the order in which they were added.
+    /// Each comes once. A family can have several, in different languages.
+    ///
+    /// To compare them with those in a script, ignore upper and lower case, and
+    /// an `@` at the start, which only makes the text vertical.
+    pub fn font_families(&self) -> Vec<String> {
+        self.fonts.names()
+    }
+
     /// Chooses the font family that replaces those that are missing. Without
     /// it, the best match in weight and slant among all fonts is taken.
     pub fn set_default_font(&mut self, name: &str) {
-        self.known = None;
-        self.fonts.set_default(name);
+        self.is_outdated |= self.fonts.set_default(name);
     }
 
     /// Draws everything that is visible at a time in milliseconds.
@@ -395,19 +411,21 @@ impl Renderer {
     /// Keeps what is known about events that are still visible, and starts
     /// with those that are new.
     fn choose_events(&mut self, script: &Script, time: i64) {
-        let version = script.events.version();
         let is_like = |known: &Known| known.info == script.info && known.styles == script.styles;
-        let is_known = self.known.as_ref().is_some_and(is_like);
-        let same_list = self.known.as_ref().is_some_and(|k| k.events == version);
-        if !is_known {
-            self.known = Some(Known {
-                info: script.info.clone(),
-                styles: script.styles.clone(),
-                events: version,
-            });
-        } else if let Some(known) = &mut self.known {
-            known.events = version;
+        if !self.known.as_ref().is_some_and(is_like) {
+            // Everything can belong somewhere else.
+            self.start_again();
         }
+        let is_outdated = std::mem::take(&mut self.is_outdated);
+        let is_known = self.known.is_some() && !is_outdated;
+        let version = script.events.version();
+        let same_list = self.known.as_ref().is_some_and(|k| k.events == version);
+        let known = self.known.get_or_insert_with(|| Known {
+            info: script.info.clone(),
+            styles: script.styles.clone(),
+            events: version,
+        });
+        known.events = version;
         let mut visible = script.events.numbers_at(time);
         visible.sort_by_key(|i| (script.events[*i].layer, script.events[*i].read_order));
         let kept = self.kept.iter().map(|kept| kept.index);
@@ -471,6 +489,13 @@ impl Renderer {
         let stored = self.video_size;
         Scale::new(&script.info, picture, self.margins, stored, &self.overrides)
     }
+}
+
+/// Changes a setting, and says whether it was another one before.
+fn change<T: PartialEq>(old: &mut T, new: T) -> bool {
+    let is_new = *old != new;
+    *old = new;
+    is_new
 }
 
 /// Makes masks, several at the same time if that is worth it.

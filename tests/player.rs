@@ -228,6 +228,41 @@ fn another_size() {
 }
 
 #[test]
+fn moving_visible_text() {
+    let events = ["a", "b", r"{\pos(20,95)\c&HFF00&}c"];
+    let mut script = script("1,1,0,2,10,10,10", &events);
+    script.events[0].end = 6000;
+    let mut renderer = renderer();
+    renderer.render(&script, 5000);
+    // The second line has made room for the first one, and stays there. That
+    // does not change with more fonts, or if something is set once more.
+    let above = renderer.render(&script, 7000);
+    assert!(above != fresh(&script, 7000));
+    renderer.add_font(&font("Other"));
+    renderer.set_margins(Margins::default());
+    renderer.set_overrides(StyleOverrides::default());
+    renderer.set_video_size(0, 0);
+    assert!(renderer.render_if_changed(&script, 7000).is_none());
+    // It only moves if it belongs somewhere else.
+    renderer.add_font(&font("Third"));
+    script.styles[0].margin_v = 30;
+    assert!(renderer.render(&script, 7000) == fresh(&script, 7000));
+    script.events[1].margin_v = 50;
+    assert!(renderer.render(&script, 7000) == fresh(&script, 7000));
+    // The controls of a player cover the lowest 40 rows, but no text.
+    script.events[1].margin_v = 5;
+    renderer.set_overrides(StyleOverrides {
+        raised: 0.4,
+        ..StyleOverrides::default()
+    });
+    let frame = renderer.render(&script, 7000);
+    assert_eq!(bounds(&frame, WHITE), Some([96, 48, 104, 55]));
+    assert_eq!(bounds(&frame, GREEN), Some([16, 86, 24, 93]));
+    renderer.set_overrides(StyleOverrides::default());
+    assert!(renderer.render(&script, 7000) == fresh(&script, 7000));
+}
+
+#[test]
 fn black_bars() {
     // The video is half as high as the picture.
     let mut renderer = Renderer::new(200, 200);
