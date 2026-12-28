@@ -185,6 +185,34 @@ fn scenes() -> Vec<(&'static str, String)> {
         let _ = writeln!(many, "Dialogue: 0,{start},{end},Default,,0,0,0,,line {i}");
     }
 
+    // Signs in a video are followed with new lines for each picture.
+    let mut sign = String::new();
+    for i in 0..PICTURES {
+        let time = |i: i64| {
+            let hundredths = (i * 100 + 12) / 24;
+            format!("0:00:{:02}.{:02}", hundredths / 100, hundredths % 100)
+        };
+        let (start, end) = (time(i), time(i + 1));
+        let (x, y) = (700.0 + 7.3 * i as f64, 600.0 - 4.1 * i as f64);
+        let (size, turn) = (100.0 + 1.7 * i as f64, 0.4 * i as f64);
+        for (layer, look) in ["\\bord6\\blur4\\3c&H402080&", "\\bord0\\blur0.6"]
+            .iter()
+            .enumerate()
+        {
+            for (row, text) in ["Calypso", "Fine tools and moonlight", "Open day and night"]
+                .iter()
+                .enumerate()
+            {
+                let y = y + (90 * row) as f64;
+                let _ = writeln!(
+                    sign,
+                    "Dialogue: {layer},{start},{end},Default,,0,0,0,,{{\\an5\\pos({x:.2},{y:.2})\
+                     \\fscx{size:.1}\\fscy{size:.1}\\frz{turn:.2}\\fry{turn:.2}\\shad0{look}}}{text}"
+                );
+            }
+        }
+    }
+
     vec![
         ("still", event(LINE)),
         ("fade", one("\\fad(1000,1000)")),
@@ -202,6 +230,7 @@ fn scenes() -> Vec<(&'static str, String)> {
         ("particles", particles),
         ("stripes", stripes),
         ("clip", event(&format!("{{{clip}}}Calypso Moonforge"))),
+        ("sign", sign),
         ("50,000 events", many),
     ]
 }
