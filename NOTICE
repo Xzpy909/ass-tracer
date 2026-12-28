@@ -8,13 +8,27 @@ ass-tracer is under the MIT license (LICENSE-MIT) or the Apache License 2.0
 the Unicode license (LICENSE-UNICODE).
 
 
-Data in this library
---------------------
+Data and code from others
+-------------------------
 
 Unicode Character Database, version 15.0.0
 Copyright © 1991-2024 Unicode, Inc.
 https://www.unicode.org/ucd/
 The tables in src/unicode/tables.rs are made from it.
+
+HarfBuzz ("Old MIT" license)
+https://github.com/harfbuzz/harfbuzz
+The tables for old Arabic fonts in src/font/cmap.rs are taken from it. Large
+parts of src/font/shape are its code, rewritten in Rust: what syllables look
+like, what each character does in them, how their parts are put in order, and
+the special cases for vowels, for Thai, Korean and Arabic, and for marks in
+fonts that do not place them.
+
+Microsoft (MIT license)
+https://github.com/harfbuzz/harfbuzz/tree/main/src/ms-use
+Changes to the Unicode data for scripts with syllables, and vowels that look
+like others, in src/font/shape/universal.rs and src/font/shape/characters.rs.
+They came with HarfBuzz.
 
 
 Projects this library learned from
@@ -24,9 +38,3 @@ libass (ISC license)
 https://github.com/libass/libass
 The reference for how subtitles should look. Its source was read to learn the
 rules it follows, but no code was copied.
-
-HarfBuzz ("Old MIT" license)
-https://github.com/harfbuzz/harfbuzz
-The reference for how letters are put together, because libass uses it. The
-places of characters in old Arabic fonts, in src/font/cmap.rs, are the same as
-in its lists ArabicPUASimplified.txt and ArabicPUATraditional.txt.
